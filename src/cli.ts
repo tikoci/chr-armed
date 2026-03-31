@@ -290,11 +290,14 @@ async function main() {
 			const userArg = args.find((a) => a.startsWith("--user="));
 			const username = userArg ? userArg.replace("--user=", "") : undefined;
 
+			const cleanupOnFailure = args.includes("--cleanup-on-failure");
+
 			const result = await provisionInstance(creds, {
 				instanceId,
 				securityListId: stack.securityListId,
 				username,
 				openPorts: ports,
+				cleanupOnFailure,
 			});
 
 			console.log(`\nSSH: ssh ${result.username}@<public-ip>`);
@@ -345,6 +348,32 @@ async function main() {
 }
 
 main().catch((err) => {
-	console.error(err.message || err);
+	const msg = err instanceof Error ? err.message : String(err);
+
+	// User-friendly hints for common OCI errors
+	if (msg.includes("NotAuthenticated") || msg.includes("401")) {
+		console.error("✗ OCI authentication failed.");
+		console.error("  Check ~/.oci/config — ensure key_file points to your private key");
+		console.error("  and the public key is uploaded to your OCI user's API Keys.");
+	} else if (msg.includes("NotAuthorized") || msg.includes("403")) {
+		console.error("✗ OCI authorization denied.");
+		console.error("  Your user may lack the required IAM policy. Check tenancy policies.");
+	} else if (msg.includes("Out of host capacity") || msg.includes("out of capacity")) {
+		console.error("✗ No compute capacity available for this shape/region.");
+		console.error("  Try a different availability domain, region, or retry later.");
+		console.error("  ARM64 A1.Flex is heavily oversubscribed on free tier.");
+	} else if (msg.includes("LimitExceeded")) {
+		console.error("✗ OCI service limit exceeded.");
+		console.error("  Free tier allows 2 x86 micro or 4 ARM64 OCPUs. Check running instances.");
+	} else if (msg.includes("ENOENT") && msg.includes(".oci")) {
+		console.error("✗ OCI config file not found.");
+		console.error("  Run `oci setup config` to create ~/.oci/config");
+	} else {
+		console.error(`✗ ${msg}`);
+	}
+
+	if (process.env.DEBUG) {
+		console.error("\nFull error:", err);
+	}
 	process.exit(1);
 });

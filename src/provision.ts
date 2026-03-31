@@ -22,6 +22,7 @@ import {
 	sendConsoleCommands,
 	waitForConsoleConnection,
 } from "./oracle/console.ts";
+import { terminateInstance } from "./oracle/instance.ts";
 import { setLockedDownRules, setOpenRules } from "./oracle/network.ts";
 
 export interface ProvisionOptions {
@@ -39,6 +40,8 @@ export interface ProvisionOptions {
 	openPorts?: string[];
 	/** Path to SSH private key for console connection */
 	sshKeyPath?: string;
+	/** Terminate instance if provisioning fails (avoids orphaned instances eating quota) */
+	cleanupOnFailure?: boolean;
 }
 
 export interface ProvisionResult {
@@ -134,6 +137,38 @@ export async function provisionInstance(
 
 	console.log("\n=== RouterOS Provisioning ===\n");
 
+	try {
+		return await _doProvision(creds, opts, { username, password, sshPublicKey, openPorts });
+	} catch (err) {
+		if (opts.cleanupOnFailure) {
+			console.error(`\n✗ Provisioning failed: ${err instanceof Error ? err.message : err}`);
+			console.log("Cleaning up: terminating instance (--cleanup-on-failure is set)...");
+			try {
+				await terminateInstance(creds, opts.instanceId);
+				console.log("✓ Instance terminated");
+			} catch (cleanupErr) {
+				console.error(
+					`⚠ Instance cleanup failed: ${cleanupErr instanceof Error ? cleanupErr.message : cleanupErr}`,
+				);
+				console.error(`  Manually terminate: ${opts.instanceId}`);
+			}
+		}
+		throw err;
+	}
+}
+
+async function _doProvision(
+	creds: OciCredentials,
+	opts: ProvisionOptions,
+	resolved: {
+		username: string;
+		password: string;
+		sshPublicKey: string | undefined;
+		openPorts: string[];
+	},
+): Promise<ProvisionResult> {
+	const { username, password, sshPublicKey, openPorts } = resolved;
+
 	// Step 1: Lock down security list
 	console.log("Step 1: Locking down security list...");
 	await setLockedDownRules(creds, opts.securityListId);
@@ -148,9 +183,10 @@ export async function provisionInstance(
 	try {
 		const activeConn = await waitForConsoleConnection(creds, conn.id);
 
-		// Step 3: Wait for RouterOS to boot, then send config
-		console.log("\nStep 3: Waiting for RouterOS boot (45s)...");
-		await Bun.sleep(45_000);
+		// Step 3: Connect to console and configure RouterOS
+		// No hardcoded boot wait — sendConsoleCommands polls for the login
+		// prompt with periodic Enter presses, covering variable boot times.
+		console.log("\nStep 3: Connecting to serial console (waiting for boot)...");
 
 		// Generate provisioning commands (run after first-boot login)
 		const script = generateProvisionScript(username, password, sshPublicKey);
@@ -161,6 +197,7 @@ export async function provisionInstance(
 			sshKeyPath: opts.sshKeyPath,
 			adminPassword: password,
 			firstBoot: true,
+			loginTimeoutMs: 120_000, // 2 min covers SSH + boot
 		});
 
 		const success = output.includes("CHR-ARMED-PROVISIONED") || output.includes("CHR-ARMED-DONE");

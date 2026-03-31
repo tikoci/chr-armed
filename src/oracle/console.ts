@@ -131,6 +131,8 @@ export async function sendConsoleCommands(
 		adminPassword?: string;
 		/** Whether this is a first-boot (needs license + password change flow) */
 		firstBoot?: boolean;
+		/** Max time in ms to wait for the login prompt (covers SSH + boot time). Default: 120s */
+		loginTimeoutMs?: number;
 	},
 ): Promise<string> {
 	const keyPath = opts?.sshKeyPath || findDefaultSshKey();
@@ -140,6 +142,7 @@ export async function sendConsoleCommands(
 
 	const password = opts?.adminPassword || "changeme";
 	const isFirstBoot = opts?.firstBoot !== false;
+	const loginTimeout = opts?.loginTimeoutMs ?? 120_000;
 
 	console.log(
 		`Sending ${commands.length} commands via serial console (firstBoot=${isFirstBoot})...`,
@@ -195,20 +198,34 @@ export async function sendConsoleCommands(
 		return false;
 	}
 
-	// --- SSH connection establishment ---
+	// --- Wait for login prompt ---
 	// Use \r only (not \r\n) — on a serial console PTY, \r is Enter.
 	// Sending \r\n causes two line endings: \r submits, \n submits again
 	// (empty), which breaks password-change prompts.
-	await Bun.sleep(5_000);
+	//
+	// Instead of a hardcoded boot wait, we connect immediately and send
+	// periodic Enter presses to solicit the login prompt. waitFor handles
+	// variable boot times (RouterOS typically boots in 15-40s).
+	await Bun.sleep(3_000); // minimal SSH establishment time
 
-	// Press Enter to trigger login prompt
-	write("\r");
-	await Bun.sleep(2_000);
-	write("\r");
+	// Send Enter presses every 5s until Login: appears (handles boot delay)
+	const loginStart = Date.now();
+	let loginFound = false;
+	while (Date.now() - loginStart < loginTimeout) {
+		write("\r");
+		// Check for Login: after each nudge (poll every 500ms for up to 5s)
+		if (await waitFor("Login:", 5_000)) {
+			loginFound = true;
+			break;
+		}
+		if (streamDone) break;
+	}
+	if (!loginFound)
+		throw new Error(`No login prompt after ${loginTimeout / 1000}s — boot may have failed`);
 
 	if (isFirstBoot) {
 		// First-boot: admin + empty password → license → password change
-		if (!(await waitFor("Login:"))) throw new Error("No login prompt detected");
+		// Login: prompt already found by the boot-wait loop above
 		write("admin\r");
 
 		if (!(await waitFor("Password:"))) throw new Error("No password prompt detected");
@@ -231,7 +248,7 @@ export async function sendConsoleCommands(
 		}
 	} else {
 		// Subsequent boot: login with known password
-		if (!(await waitFor("Login:"))) throw new Error("No login prompt detected");
+		// Login: prompt already found by the boot-wait loop above
 		write("admin\r");
 
 		if (!(await waitFor("Password:"))) throw new Error("No password prompt detected");
