@@ -21,6 +21,9 @@ const commands = [
 	"setup-network",
 	"teardown-network",
 	"launch",
+	"provision",
+	"open-ports",
+	"close-ports",
 	"terminate",
 ] as const;
 type Command = (typeof commands)[number];
@@ -47,7 +50,14 @@ async function main() {
 	if (!command || !commands.includes(command)) usage();
 
 	// Commands that don't require a channel argument
-	const noChannelCommands: Command[] = ["setup-network", "teardown-network", "terminate"];
+	const noChannelCommands: Command[] = [
+		"setup-network",
+		"teardown-network",
+		"provision",
+		"open-ports",
+		"close-ports",
+		"terminate",
+	];
 	const channel = noChannelCommands.includes(command)
 		? ("stable" as Channel)
 		: parseChannel(args[1]);
@@ -227,6 +237,64 @@ async function main() {
 				console.log(`WebFig: https://${publicIp}`);
 				console.log(`WinBox: ${publicIp}:8291`);
 			}
+			break;
+		}
+
+		case "provision": {
+			const { loadCredentials } = await import("./oracle/auth.ts");
+			const { provisionInstance } = await import("./provision.ts");
+			const { setupNetwork } = await import("./oracle/network.ts");
+
+			const creds = loadCredentials();
+			const instanceId = process.env.CHR_INSTANCE_ID;
+			if (!instanceId) {
+				throw new Error("Set CHR_INSTANCE_ID env var");
+			}
+
+			// Find the security list from the network stack
+			const stack = await setupNetwork(creds);
+
+			const portsArg = args.find((a) => a.startsWith("--ports="));
+			const ports = portsArg ? portsArg.replace("--ports=", "").split(",") : ["ssh"];
+
+			const userArg = args.find((a) => a.startsWith("--user="));
+			const username = userArg ? userArg.replace("--user=", "") : undefined;
+
+			const result = await provisionInstance(creds, {
+				instanceId,
+				securityListId: stack.securityListId,
+				username,
+				openPorts: ports,
+			});
+
+			console.log(`\nSSH: ssh ${result.username}@<public-ip>`);
+			break;
+		}
+
+		case "open-ports": {
+			const { loadCredentials } = await import("./oracle/auth.ts");
+			const { setupNetwork, setOpenRules } = await import("./oracle/network.ts");
+
+			const creds = loadCredentials();
+			const stack = await setupNetwork(creds);
+
+			const portsArg = args.find((a) => a.startsWith("--ports="));
+			const ports = portsArg
+				? portsArg.replace("--ports=", "").split(",")
+				: ["ssh", "webfig", "api"];
+
+			await setOpenRules(creds, stack.securityListId, ports);
+			break;
+		}
+
+		case "close-ports": {
+			const { loadCredentials } = await import("./oracle/auth.ts");
+			const { setupNetwork, setLockedDownRules } = await import("./oracle/network.ts");
+
+			const creds = loadCredentials();
+			const stack = await setupNetwork(creds);
+
+			await setLockedDownRules(creds, stack.securityListId);
 			break;
 		}
 

@@ -48,8 +48,16 @@ teardown-network:
 	@bun run src/cli.ts teardown-network
 
 .PHONY: provision
-provision: import-image setup-network
-	@echo "Image imported and network ready. Use 'make launch CHR_IMAGE_ID=ocid1...' to create an instance."
+provision:
+	@bun run src/cli.ts provision --ports=$(or $(PORTS),ssh)
+
+.PHONY: open-ports
+open-ports:
+	@bun run src/cli.ts open-ports --ports=$(or $(PORTS),ssh,webfig,api)
+
+.PHONY: close-ports
+close-ports:
+	@bun run src/cli.ts close-ports
 
 .PHONY: launch
 launch:

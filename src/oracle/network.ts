@@ -233,6 +233,122 @@ export async function setSecurityRules(
 	console.log("Security rules set (SSH, WebFig, WinBox, API, ICMP)");
 }
 
+/** Well-known RouterOS port sets for security list management. */
+export const PORT_PRESETS: Record<string, { port: number; desc: string }[]> = {
+	ssh: [{ port: 22, desc: "SSH" }],
+	webfig: [
+		{ port: 80, desc: "WebFig HTTP" },
+		{ port: 443, desc: "WebFig HTTPS" },
+	],
+	winbox: [{ port: 8291, desc: "WinBox" }],
+	api: [
+		{ port: 8728, desc: "RouterOS API" },
+		{ port: 8729, desc: "RouterOS API-SSL" },
+	],
+};
+
+/**
+ * Set security list to locked-down state — no public ingress, egress only.
+ * Used during initial boot before RouterOS is configured with a password.
+ */
+export async function setLockedDownRules(
+	creds: OciCredentials,
+	securityListId: string,
+): Promise<void> {
+	console.log("Locking down security list (no public ingress)");
+
+	const body = {
+		ingressSecurityRules: [],
+		egressSecurityRules: [
+			{
+				destination: "0.0.0.0/0",
+				protocol: "all",
+				isStateless: false,
+				description: "Allow all egress",
+			},
+		],
+	};
+
+	const response = await ociRequest(
+		"PUT",
+		SERVICE,
+		`/20160918/securityLists/${securityListId}`,
+		creds,
+		body,
+	);
+	if (!response.ok) {
+		throw new Error(`Security list lockdown failed: ${response.status} ${await response.text()}`);
+	}
+	console.log("Security list locked down");
+}
+
+/**
+ * Open specific ports on the security list.
+ * @param portSets - Array of preset names: "ssh", "webfig", "winbox", "api"
+ */
+export async function setOpenRules(
+	creds: OciCredentials,
+	securityListId: string,
+	portSets: string[],
+): Promise<void> {
+	const tcpIngress = (port: number, desc: string) => ({
+		source: "0.0.0.0/0",
+		protocol: "6",
+		isStateless: false,
+		tcpOptions: { destinationPortRange: { min: port, max: port } },
+		description: desc,
+	});
+
+	const ingressRules: Array<Record<string, unknown>> = [];
+	for (const name of portSets) {
+		const ports = PORT_PRESETS[name];
+		if (!ports) {
+			console.warn(
+				`Unknown port preset: ${name} (available: ${Object.keys(PORT_PRESETS).join(", ")})`,
+			);
+			continue;
+		}
+		for (const p of ports) {
+			ingressRules.push(tcpIngress(p.port, p.desc));
+		}
+	}
+
+	// Always allow ICMP
+	ingressRules.push({
+		source: "0.0.0.0/0",
+		protocol: "1",
+		isStateless: false,
+		description: "ICMP (ping)",
+	});
+
+	const openPorts = ingressRules.filter((r) => r.tcpOptions).map((r) => r.description);
+	console.log(`Opening ports: ${openPorts.join(", ")}`);
+
+	const body = {
+		ingressSecurityRules: ingressRules,
+		egressSecurityRules: [
+			{
+				destination: "0.0.0.0/0",
+				protocol: "all",
+				isStateless: false,
+				description: "Allow all egress",
+			},
+		],
+	};
+
+	const response = await ociRequest(
+		"PUT",
+		SERVICE,
+		`/20160918/securityLists/${securityListId}`,
+		creds,
+		body,
+	);
+	if (!response.ok) {
+		throw new Error(`Security list update failed: ${response.status} ${await response.text()}`);
+	}
+	console.log("Security list updated");
+}
+
 // --- Subnet ---
 
 /** Create a public subnet in the VCN. */
