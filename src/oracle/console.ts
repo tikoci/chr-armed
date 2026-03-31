@@ -181,7 +181,7 @@ export async function sendConsoleCommands(
 	// Sequential prompt matching — each waitFor searches only NEW buffer content
 	let matchOffset = 0;
 
-	async function waitFor(pattern: string, timeoutMs = 30_000): Promise<boolean> {
+	async function waitFor(pattern: string, timeoutMs = 30_000, quiet = false): Promise<boolean> {
 		const start = Date.now();
 		while (Date.now() - start < timeoutMs) {
 			const idx = buffer.indexOf(pattern, matchOffset);
@@ -192,9 +192,11 @@ export async function sendConsoleCommands(
 			if (streamDone) return false;
 			await Bun.sleep(500);
 		}
-		console.warn(
-			`waitFor("${pattern}") timed out. Buffer tail: ${buffer.slice(-200).replace(/\r?\n/g, "\\n")}`,
-		);
+		if (!quiet) {
+			console.warn(
+				`waitFor("${pattern}") timed out. Buffer tail: ${buffer.slice(-200).replace(/\r?\n/g, "\\n")}`,
+			);
+		}
 		return false;
 	}
 
@@ -214,7 +216,7 @@ export async function sendConsoleCommands(
 	while (Date.now() - loginStart < loginTimeout) {
 		write("\r");
 		// Check for Login: after each nudge (poll every 500ms for up to 5s)
-		if (await waitFor("Login:", 5_000)) {
+		if (await waitFor("Login:", 5_000, true)) {
 			loginFound = true;
 			break;
 		}
