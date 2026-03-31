@@ -39,13 +39,25 @@ upload: convert
 import-image: upload
 	@bun run src/cli.ts import $(CHR_VERSION) --output $(OUTPUT_DIR)
 
+.PHONY: setup-network
+setup-network:
+	@bun run src/cli.ts setup-network
+
+.PHONY: teardown-network
+teardown-network:
+	@bun run src/cli.ts teardown-network
+
 .PHONY: provision
-provision: import-image
-	@echo "Image imported. Use 'make launch' to create an instance."
+provision: import-image setup-network
+	@echo "Image imported and network ready. Use 'make launch CHR_IMAGE_ID=ocid1...' to create an instance."
 
 .PHONY: launch
 launch:
 	@bun run src/cli.ts launch $(CHR_VERSION)
+
+.PHONY: terminate
+terminate:
+	@bun run src/cli.ts terminate
 
 # --- Testing ---
 .PHONY: test
@@ -88,8 +100,11 @@ help:
 	@echo "  make convert          Download + convert raw → qcow2"
 	@echo "  make upload           Upload qcow2 to Oracle bucket"
 	@echo "  make import-image     Import as OCI custom image"
-	@echo "  make provision        Full pipeline: convert → upload → import"
-	@echo "  make launch           Launch an Oracle instance from imported image"
+	@echo "  make setup-network    Create VCN, subnet, security list, IGW"
+	@echo "  make teardown-network Destroy the chr-vcn network stack"
+	@echo "  make provision        Full pipeline: convert → upload → import → network"
+	@echo "  make launch           Launch instance (needs CHR_IMAGE_ID env)"
+	@echo "  make terminate        Terminate instance (needs CHR_INSTANCE_ID env)"
 	@echo "  make test             Run unit tests"
 	@echo "  make test-integration Run integration tests (requires Oracle creds)"
 	@echo "  make lint             Run Biome linter"

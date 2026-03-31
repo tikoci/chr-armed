@@ -85,7 +85,16 @@ export async function launchInstance(creds: OciCredentials, opts: LaunchOptions)
 
 	const response = await ociRequest("POST", SERVICE, "/20160918/instances", creds, body);
 	if (!response.ok) {
-		throw new Error(`Instance launch failed: ${response.status} ${await response.text()}`);
+		const text = await response.text();
+		// "Out of host capacity" is common on free-tier A1.Flex — surface it clearly
+		if (text.includes("Out of host capacity")) {
+			throw new Error(
+				"Out of host capacity — A1.Flex instances are oversubscribed in this region. " +
+					"Retry later or try a different availability domain. " +
+					"See: https://docs.oracle.com/iaas/Content/Compute/References/troubleshoot-out-of-host-capacity.htm",
+			);
+		}
+		throw new Error(`Instance launch failed: ${response.status} ${text}`);
 	}
 
 	const result = (await response.json()) as InstanceInfo;

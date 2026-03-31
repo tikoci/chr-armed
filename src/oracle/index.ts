@@ -21,3 +21,18 @@ export {
 	terminateInstance,
 } from "./instance.ts";
 export type { LaunchOptions, InstanceInfo } from "./instance.ts";
+
+export {
+	setupNetwork,
+	teardownNetwork,
+	listVcns,
+	createVcn,
+	deleteVcn,
+	createInternetGateway,
+	deleteInternetGateway,
+	setDefaultRoute,
+	setSecurityRules,
+	createSubnet,
+	deleteSubnet,
+} from "./network.ts";
+export type { VcnInfo, SubnetInfo, InternetGatewayInfo, NetworkStack } from "./network.ts";

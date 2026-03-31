@@ -13,7 +13,16 @@ import { parseArgs } from "node:util";
 import { convertImage } from "./convert.ts";
 import { type Channel, chrImageName, resolveAllVersions, resolveVersion } from "./versions.ts";
 
-const commands = ["version", "convert", "upload", "import", "launch"] as const;
+const commands = [
+	"version",
+	"convert",
+	"upload",
+	"import",
+	"setup-network",
+	"teardown-network",
+	"launch",
+	"terminate",
+] as const;
 type Command = (typeof commands)[number];
 
 function usage(): never {
@@ -37,7 +46,11 @@ async function main() {
 
 	if (!command || !commands.includes(command)) usage();
 
-	const channel = parseChannel(args[1]);
+	// Commands that don't require a channel argument
+	const noChannelCommands: Command[] = ["setup-network", "teardown-network", "terminate"];
+	const channel = noChannelCommands.includes(command)
+		? ("stable" as Channel)
+		: parseChannel(args[1]);
 
 	switch (command) {
 		case "version": {
@@ -115,6 +128,59 @@ async function main() {
 			break;
 		}
 
+		case "setup-network": {
+			const { loadCredentials } = await import("./oracle/auth.ts");
+			const { setupNetwork } = await import("./oracle/network.ts");
+
+			const creds = loadCredentials();
+			const stack = await setupNetwork(creds);
+
+			console.log("\nNetwork stack ready:");
+			console.log(`  VCN:    ${stack.vcnId}`);
+			console.log(`  Subnet: ${stack.subnetId}`);
+			break;
+		}
+
+		case "teardown-network": {
+			const { loadCredentials } = await import("./oracle/auth.ts");
+			const { listVcns } = await import("./oracle/network.ts");
+			const { listSubnets } = await import("./oracle/instance.ts");
+
+			const creds = loadCredentials();
+			const vcns = await listVcns(creds);
+			const chrVcn = vcns.find(
+				(v) => v.displayName === "chr-vcn" && v.lifecycleState === "AVAILABLE",
+			);
+
+			if (!chrVcn) {
+				console.log("No chr-vcn found to tear down");
+				break;
+			}
+
+			// Find IGW
+			const { ociRequest: req } = await import("./oracle/auth.ts");
+			const igwResp = await req(
+				"GET",
+				"iaas",
+				`/20160918/internetGateways?compartmentId=${encodeURIComponent(creds.compartmentId)}&vcnId=${encodeURIComponent(chrVcn.id)}`,
+				creds,
+			);
+			const igws = igwResp.ok ? ((await igwResp.json()) as Array<{ id: string }>) : [];
+
+			const subs = await listSubnets(creds);
+			const chrSub = subs.find((s) => s.vcnId === chrVcn.id);
+
+			const { teardownNetwork } = await import("./oracle/network.ts");
+			await teardownNetwork(creds, {
+				vcnId: chrVcn.id,
+				subnetId: chrSub?.id || "",
+				internetGatewayId: igws[0]?.id || "",
+				securityListId: chrVcn.defaultSecurityListId,
+				routeTableId: chrVcn.defaultRouteTableId,
+			});
+			break;
+		}
+
 		case "launch": {
 			const version = await resolveVersion(channel);
 			const { loadCredentials } = await import("./oracle/auth.ts");
@@ -125,22 +191,56 @@ async function main() {
 				waitForInstance,
 				getInstancePublicIp,
 			} = await import("./oracle/instance.ts");
+			const { setupNetwork } = await import("./oracle/network.ts");
 
 			const creds = loadCredentials();
 
-			// Auto-discover AD and subnet
+			// Get or create network
+			const stack = await setupNetwork(creds);
+
+			// Auto-discover AD
 			const ads = await listAvailabilityDomains(creds);
 			if (ads.length === 0) throw new Error("No availability domains found");
 
-			const subnets = await listSubnets(creds);
-			if (subnets.length === 0) {
-				throw new Error("No subnets found. Create a VCN with a public subnet first.");
+			// Need image ID — check env or find by name
+			const imageId = process.env.CHR_IMAGE_ID;
+			if (!imageId) {
+				throw new Error("Set CHR_IMAGE_ID env var (from 'make import-image' output)");
 			}
 
-			// Would need the image ID — for now, print instructions
-			console.log(`Ready to launch CHR ${version} on ${ads[0].name}`);
-			console.log(`Subnet: ${subnets[0].displayName} (${subnets[0].id})`);
-			console.log("Use 'bun run src/cli.ts import <channel>' first to get an image ID.");
+			const instanceId = await launchInstance(creds, {
+				imageId,
+				displayName: `chr-${version}`,
+				availabilityDomain: ads[0].name,
+				subnetId: stack.subnetId,
+				ocpus: 1,
+				memoryInGBs: 1,
+			});
+
+			const instance = await waitForInstance(creds, instanceId);
+			const publicIp = await getInstancePublicIp(creds, instanceId);
+
+			console.log(`\nInstance running: ${instance.id}`);
+			if (publicIp) {
+				console.log(`Public IP: ${publicIp}`);
+				console.log(`SSH: ssh admin@${publicIp}`);
+				console.log(`WebFig: https://${publicIp}`);
+				console.log(`WinBox: ${publicIp}:8291`);
+			}
+			break;
+		}
+
+		case "terminate": {
+			const { loadCredentials } = await import("./oracle/auth.ts");
+			const { terminateInstance } = await import("./oracle/instance.ts");
+
+			const creds = loadCredentials();
+			const instanceId = process.env.CHR_INSTANCE_ID || args[1];
+			if (!instanceId) {
+				throw new Error("Set CHR_INSTANCE_ID env var or pass instance OCID as argument");
+			}
+			await terminateInstance(creds, instanceId);
+			console.log("Instance termination initiated");
 			break;
 		}
 	}
