@@ -23,8 +23,8 @@ export async function resolveVersion(channel: Channel): Promise<string> {
 	}
 
 	const text = await response.text();
-	// Response format: version number on first line (e.g., "7.16.2")
-	const version = text.trim().split("\n")[0]?.trim();
+	// Response format: "7.22.1 1774276515" (version + unix timestamp)
+	const version = text.trim().split(/\s+/)[0]?.trim();
 	if (!version || !/^\d+\.\d+/.test(version)) {
 		throw new Error(`Unexpected version format for ${channel}: ${text}`);
 	}

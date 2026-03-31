@@ -87,8 +87,9 @@ export async function waitForImage(
 }
 
 /**
- * Update image shape compatibility to restrict to ARM64 Ampere shapes.
+ * Add image shape compatibility for ARM64 Ampere shapes.
  * This corresponds to the manual "Edit Details → select VM.Standard.A1.Flex" step.
+ * A1.Flex supports 1-80 OCPUs and 1-512 GB RAM; we constrain to free-tier-friendly defaults.
  */
 export async function setImageShapeCompatibility(
 	creds: OciCredentials,
@@ -98,7 +99,10 @@ export async function setImageShapeCompatibility(
 	console.log(`Setting shape compatibility: ${imageId} → ${shape}`);
 
 	const path = `/20160918/images/${imageId}/shapes/${shape}`;
-	const body = { memoryConstraints: {}, ocpuConstraints: {} };
+	const body = {
+		memoryConstraints: { minInGBs: 1, maxInGBs: 24 },
+		ocpuConstraints: { min: 1, max: 4 },
+	};
 
 	const response = await ociRequest("PUT", SERVICE, path, creds, body);
 	if (!response.ok) {

@@ -5,12 +5,18 @@
  * https://docs.oracle.com/en-us/iaas/Content/API/Concepts/signingrequests.htm
  *
  * Uses RSA-SHA256 signatures over canonicalized headers.
- * Supports loading credentials from .env or environment variables.
+ *
+ * Credential resolution order:
+ * 1. Environment variables (OCI_TENANCY_OCID, etc.) — for CI/GitHub Actions
+ * 2. ~/.oci/config [DEFAULT] profile — standard OCI CLI config
+ * 3. .env file in project root — loaded by Bun automatically
+ *
+ * compartmentId defaults to tenancyOcid (root compartment) if not set.
  */
 
 import { createSign } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 export interface OciCredentials {
 	tenancyOcid: string;
@@ -31,8 +37,76 @@ export interface OciSignedHeaders {
 	host: string;
 }
 
-/** Load OCI credentials from environment variables. */
+/** Parse an OCI CLI config file (INI format). Returns the [DEFAULT] profile. */
+export function parseOciConfig(configPath?: string): Record<string, string> | null {
+	const path = configPath || join(process.env.HOME || "", ".oci", "config");
+	if (!existsSync(path)) return null;
+
+	const text = readFileSync(path, "utf-8");
+	const result: Record<string, string> = {};
+	let inDefault = false;
+
+	for (const line of text.split("\n")) {
+		const trimmed = line.trim();
+		if (trimmed === "[DEFAULT]") {
+			inDefault = true;
+			continue;
+		}
+		if (trimmed.startsWith("[")) {
+			inDefault = false;
+			continue;
+		}
+		if (inDefault && trimmed.includes("=")) {
+			const eqIdx = trimmed.indexOf("=");
+			const key = trimmed.slice(0, eqIdx).trim();
+			const value = trimmed.slice(eqIdx + 1).trim();
+			result[key] = value;
+		}
+	}
+
+	return Object.keys(result).length > 0 ? result : null;
+}
+
+function resolvePath(p: string): string {
+	return resolve(p.replace(/^~/, process.env.HOME || ""));
+}
+
+/** Load private key from a file path, handling ~ expansion. */
+function loadPrivateKey(keyPath: string): string {
+	const resolved = resolvePath(keyPath);
+	if (!existsSync(resolved)) {
+		throw new Error(`Private key not found: ${resolved}`);
+	}
+	return readFileSync(resolved, "utf-8");
+}
+
+/**
+ * Load OCI credentials. Resolution order:
+ * 1. Environment variables (OCI_TENANCY_OCID, OCI_USER_OCID, etc.)
+ * 2. ~/.oci/config [DEFAULT] profile
+ *
+ * compartmentId falls back to tenancyOcid (root compartment).
+ */
 export function loadCredentials(): OciCredentials {
+	// Try env vars first
+	if (process.env.OCI_TENANCY_OCID && process.env.OCI_USER_OCID) {
+		return loadFromEnv();
+	}
+
+	// Fall back to ~/.oci/config
+	const config = parseOciConfig();
+	if (config) {
+		return loadFromConfig(config);
+	}
+
+	throw new Error(
+		"No OCI credentials found. Either:\n" +
+			"  - Set OCI_TENANCY_OCID, OCI_USER_OCID, etc. environment variables\n" +
+			"  - Run 'oci setup config' to create ~/.oci/config",
+	);
+}
+
+function loadFromEnv(): OciCredentials {
 	const required = (key: string): string => {
 		const val = process.env[key];
 		if (!val) throw new Error(`Missing environment variable: ${key}`);
@@ -40,24 +114,46 @@ export function loadCredentials(): OciCredentials {
 	};
 
 	let privateKey: string;
-	const keyPath = process.env.OCI_PRIVATE_KEY_PATH;
 	const keyContent = process.env.OCI_PRIVATE_KEY;
+	const keyPath = process.env.OCI_PRIVATE_KEY_PATH;
 
 	if (keyContent) {
 		privateKey = keyContent;
 	} else if (keyPath) {
-		privateKey = readFileSync(resolve(keyPath.replace("~", process.env.HOME || "")), "utf-8");
+		privateKey = loadPrivateKey(keyPath);
 	} else {
 		throw new Error("Set OCI_PRIVATE_KEY or OCI_PRIVATE_KEY_PATH");
 	}
 
+	const tenancyOcid = required("OCI_TENANCY_OCID");
 	return {
-		tenancyOcid: required("OCI_TENANCY_OCID"),
+		tenancyOcid,
 		userOcid: required("OCI_USER_OCID"),
 		fingerprint: required("OCI_FINGERPRINT"),
 		privateKey,
 		region: required("OCI_REGION"),
-		compartmentId: required("OCI_COMPARTMENT_ID"),
+		compartmentId: process.env.OCI_COMPARTMENT_ID || tenancyOcid,
+	};
+}
+
+function loadFromConfig(config: Record<string, string>): OciCredentials {
+	const required = (key: string): string => {
+		const val = config[key];
+		if (!val) throw new Error(`Missing key '${key}' in ~/.oci/config [DEFAULT]`);
+		return val;
+	};
+
+	const keyPath = required("key_file");
+	const privateKey = loadPrivateKey(keyPath);
+	const tenancyOcid = required("tenancy");
+
+	return {
+		tenancyOcid,
+		userOcid: required("user"),
+		fingerprint: required("fingerprint"),
+		privateKey,
+		region: required("region"),
+		compartmentId: config.compartment_id || process.env.OCI_COMPARTMENT_ID || tenancyOcid,
 	};
 }
 
@@ -78,6 +174,7 @@ export function signRequest(
 	host: string,
 	creds: OciCredentials,
 	body?: string | Buffer,
+	contentType?: string,
 ): OciSignedHeaders {
 	const now = new Date().toUTCString();
 	const headersToSign: string[] = ["date", "(request-target)", "host"];
@@ -99,13 +196,14 @@ export function signRequest(
 		const hasher = new Bun.CryptoHasher("sha256");
 		hasher.update(bodyBytes);
 		const bodyHash = hasher.digest("base64");
+		const ct = contentType || "application/json";
 
 		headersToSign.push("content-type", "content-length", "x-content-sha256");
-		signingParts["content-type"] = "application/json";
+		signingParts["content-type"] = ct;
 		signingParts["content-length"] = String(bodyBytes.length);
 		signingParts["x-content-sha256"] = bodyHash;
 
-		result["content-type"] = "application/json";
+		result["content-type"] = ct;
 		result["content-length"] = String(bodyBytes.length);
 		result["x-content-sha256"] = bodyHash;
 	}

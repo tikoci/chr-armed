@@ -93,23 +93,12 @@ export async function uploadObject(
 	console.log(`Uploading: ${filePath} → ${bucketName}/${name}`);
 	const fileData = readFileSync(filePath);
 
-	// For object upload, we need content-type and content-length
-	const hasher = new Bun.CryptoHasher("sha256");
-	hasher.update(fileData);
-	const sha256 = hasher.digest("base64");
-
-	const headers = signRequest("PUT", path, host, creds, fileData);
-	// Override content-type for binary upload
-	const fetchHeaders: Record<string, string> = {
-		...(headers as unknown as Record<string, string>),
-		"content-type": "application/octet-stream",
-		"content-length": String(fileData.length),
-		"x-content-sha256": sha256,
-	};
+	// Sign with correct content-type for binary upload
+	const headers = signRequest("PUT", path, host, creds, fileData, "application/octet-stream");
 
 	const response = await fetch(`https://${host}${path}`, {
 		method: "PUT",
-		headers: fetchHeaders,
+		headers: headers as unknown as HeadersInit,
 		body: fileData,
 	});
 
