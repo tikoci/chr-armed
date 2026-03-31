@@ -1,17 +1,21 @@
 #!/usr/bin/env bun
 /**
- * End-to-end test: secure provisioning on x86 E2.1.Micro.
+ * End-to-end test: secure provisioning on OCI.
+ *
+ * Supports both x86 (E2.1.Micro) and ARM64 (A1.Flex) via --arch flag.
  *
  * Workflow:
  * 1. Lock down security list (no public ingress)
- * 2. Launch x86 instance
+ * 2. Launch instance (shape chosen by arch)
  * 3. Create serial console connection
- * 4. Wait for boot, send RouterOS config
+ * 4. Smart boot wait + send RouterOS config
  * 5. Open SSH port
  * 6. Verify SSH access with new credentials
  * 7. Terminate + cleanup
  *
- * Usage: CHR_IMAGE_ID=ocid1... bun run scripts/test-provision.ts
+ * Usage:
+ *   CHR_IMAGE_ID=ocid1... bun run scripts/test-provision.ts
+ *   CHR_IMAGE_ID=ocid1... bun run scripts/test-provision.ts --arch=arm64
  */
 
 import { loadCredentials } from "../src/oracle/auth.ts";

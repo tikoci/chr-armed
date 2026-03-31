@@ -51,7 +51,10 @@ function parseChannel(arg: string | undefined): Channel {
 
 async function main() {
 	const args = process.argv.slice(2);
-	const command = args[0] as Command;
+	// Separate flags (--key=value) from positional args
+	const flags = args.filter((a) => a.startsWith("--"));
+	const positional = args.filter((a) => !a.startsWith("--"));
+	const command = positional[0] as Command;
 
 	if (!command || !commands.includes(command)) usage();
 
@@ -66,15 +69,15 @@ async function main() {
 	];
 	const channel = noChannelCommands.includes(command)
 		? ("stable" as Channel)
-		: parseChannel(args[1]);
+		: parseChannel(positional[1]);
 
 	// Parse --arch flag (default: arm64)
-	const archArg = args.find((a) => a.startsWith("--arch="));
+	const archArg = flags.find((a) => a.startsWith("--arch="));
 	const arch: Arch = archArg?.replace("--arch=", "") === "x86" ? "x86" : "arm64";
 
 	switch (command) {
 		case "version": {
-			if (args[1] === "all") {
+			if (positional[1] === "all") {
 				const versions = await resolveAllVersions();
 				for (const v of versions) {
 					console.log(`${v.channel}: ${v.version}`);
@@ -284,13 +287,13 @@ async function main() {
 			// Find the security list from the network stack
 			const stack = await setupNetwork(creds);
 
-			const portsArg = args.find((a) => a.startsWith("--ports="));
+			const portsArg = flags.find((a) => a.startsWith("--ports="));
 			const ports = portsArg ? portsArg.replace("--ports=", "").split(",") : ["ssh"];
 
-			const userArg = args.find((a) => a.startsWith("--user="));
+			const userArg = flags.find((a) => a.startsWith("--user="));
 			const username = userArg ? userArg.replace("--user=", "") : undefined;
 
-			const cleanupOnFailure = args.includes("--cleanup-on-failure");
+			const cleanupOnFailure = flags.includes("--cleanup-on-failure");
 
 			const result = await provisionInstance(creds, {
 				instanceId,
@@ -311,7 +314,7 @@ async function main() {
 			const creds = loadCredentials();
 			const stack = await setupNetwork(creds);
 
-			const portsArg = args.find((a) => a.startsWith("--ports="));
+			const portsArg = flags.find((a) => a.startsWith("--ports="));
 			const ports = portsArg
 				? portsArg.replace("--ports=", "").split(",")
 				: ["ssh", "webfig", "api"];
@@ -336,7 +339,7 @@ async function main() {
 			const { terminateInstance } = await import("./oracle/instance.ts");
 
 			const creds = loadCredentials();
-			const instanceId = process.env.CHR_INSTANCE_ID || args[1];
+			const instanceId = process.env.CHR_INSTANCE_ID || positional[1];
 			if (!instanceId) {
 				throw new Error("Set CHR_INSTANCE_ID env var or pass instance OCID as argument");
 			}
