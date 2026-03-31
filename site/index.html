@@ -101,15 +101,43 @@ curl -u admin: http://&lt;public-ip&gt;/rest/system/resource</code></pre>
 
 		<section>
 			<h2>Automated Setup</h2>
-			<p>Use our CLI scripts to automate the entire process:</p>
-			<pre><code># Clone and set up
+			<p>Use our CLI to automate the entire process:</p>
+			<pre><code># Clone and install
 git clone https://github.com/tikoci/chr-armed.git
-cd chr-armed
-bun install
-cp .env.example .env  # Fill in your OCI credentials
+cd chr-armed &amp;&amp; bun install
 
-# Full pipeline: download → convert → upload → import → configure
-make provision CHR_VERSION=stable</code></pre>
+# Convert: download ARM64 CHR → QCOW2
+make convert CHR_VERSION=stable
+
+# Upload + import as OCI custom image (needs ~/.oci/config)
+make upload CHR_VERSION=stable
+make import-image CHR_VERSION=stable
+
+# Create VCN, subnet, security list, internet gateway
+make setup-network
+
+# Launch instance (set image ID from import-image output)
+CHR_IMAGE_ID=ocid1.image... make launch CHR_VERSION=stable
+
+# Clean up when done
+CHR_INSTANCE_ID=ocid1.instance... make terminate
+make teardown-network</code></pre>
+		</section>
+
+		<section>
+			<h2>What You Get</h2>
+			<table>
+				<thead><tr><th>Feature</th><th>Detail</th></tr></thead>
+				<tbody>
+					<tr><td>Shape</td><td>VM.Standard.A1.Flex (ARM64 Ampere)</td></tr>
+					<tr><td>Free Tier</td><td>Up to 4 OCPUs + 24 GB RAM</td></tr>
+					<tr><td>Boot</td><td>UEFI (native ARM64, no repackaging needed)</td></tr>
+					<tr><td>Networking</td><td>VirtIO NIC with public IP</td></tr>
+					<tr><td>Ports</td><td>SSH(22), WebFig(80/443), WinBox(8291), API(8728/8729)</td></tr>
+					<tr><td>Default Login</td><td><code>admin</code> / no password</td></tr>
+				</tbody>
+			</table>
+			<p><mark>⚠ Change the default password immediately after first login.</mark></p>
 		</section>
 	</main>
 

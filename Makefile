@@ -66,7 +66,7 @@ test:
 
 .PHONY: test-integration
 test-integration:
-	bun test test/integration/
+	OCI_INTEGRATION_TEST=1 CHR_IMAGE_ID=$(CHR_IMAGE_ID) bun test test/integration/
 
 .PHONY: lint
 lint:
