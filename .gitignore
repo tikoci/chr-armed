@@ -25,6 +25,11 @@ Lab/**/*.img
 Lab/**/*.qcow2
 Lab/**/*.raw
 
+# AWS credentials
+tikoci_*.csv
+*.csv
+.aws/
+
 # Editor
 *.swp
 *.swo
