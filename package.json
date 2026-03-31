@@ -1,0 +1,18 @@
+{
+	"name": "chr-armed",
+	"version": "0.1.0",
+	"description": "ARM64 CHR images for Oracle Cloud and QCOW2 distribution",
+	"type": "module",
+	"scripts": {
+		"build": "make",
+		"lint": "biome check .",
+		"lint:fix": "biome check --write .",
+		"fmt": "biome format --write .",
+		"test": "bun test",
+		"test:integration": "bun test test/integration/"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "^1.9.0"
+	},
+	"dependencies": {}
+}

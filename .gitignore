@@ -1,0 +1,31 @@
+# Build artifacts
+Machines/
+*.img
+*.img.zip
+*.qcow2
+*.raw
+
+# Dependencies
+node_modules/
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Oracle Cloud config
+.oci/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Lab artifacts (scripts tracked, images not)
+Lab/**/*.img
+Lab/**/*.qcow2
+Lab/**/*.raw
+
+# Editor
+*.swp
+*.swo
+*~

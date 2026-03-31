@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>chr-armed — ARM64 CHR for Oracle Cloud</title>
+	<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css">
+	<style>
+		:root { --pico-font-size: 16px; }
+		.hero { text-align: center; padding: 2rem 0; }
+		.step-number {
+			display: inline-flex; align-items: center; justify-content: center;
+			width: 2rem; height: 2rem; border-radius: 50%;
+			background: var(--pico-primary); color: var(--pico-primary-inverse);
+			font-weight: bold; margin-right: 0.5rem;
+		}
+		pre { overflow-x: auto; }
+	</style>
+</head>
+<body>
+	<header class="container">
+		<nav>
+			<ul><li><strong>chr-armed</strong></li></ul>
+			<ul>
+				<li><a href="#download">Download</a></li>
+				<li><a href="#setup">Setup</a></li>
+				<li><a href="https://github.com/tikoci/chr-armed">GitHub</a></li>
+			</ul>
+		</nav>
+	</header>
+
+	<main class="container">
+		<section class="hero">
+			<h1>RouterOS CHR on Oracle Cloud</h1>
+			<p>ARM64 QCOW2 images for Oracle Cloud "Always Free" Ampere instances</p>
+		</section>
+
+		<section id="download">
+			<h2>Download Images</h2>
+			<p>Pre-built QCOW2 images for each RouterOS release channel:</p>
+			<div id="images-list">
+				<article aria-busy="true">Loading latest versions…</article>
+			</div>
+		</section>
+
+		<section id="setup">
+			<h2>Quick Setup</h2>
+			<p>Get CHR running on Oracle Cloud in 7 steps:</p>
+
+			<article>
+				<h3><span class="step-number">1</span> Download QCOW2 Image</h3>
+				<p>Download the latest ARM64 QCOW2 from the table above, or convert manually:</p>
+				<pre><code>wget https://download.mikrotik.com/routeros/7.x/chr-7.x-arm64.img.zip
+unzip chr-7.x-arm64.img.zip
+qemu-img convert -f raw -O qcow2 chr-7.x-arm64.img chr-7.x-arm64.qcow2</code></pre>
+			</article>
+
+			<article>
+				<h3><span class="step-number">2</span> Upload to Oracle Bucket</h3>
+				<pre><code>oci os object put --bucket-name chr-images --file chr-7.x-arm64.qcow2</code></pre>
+			</article>
+
+			<article>
+				<h3><span class="step-number">3</span> Import as Custom Image</h3>
+				<p>In the OCI Console: Compute → Custom Images → Import Image</p>
+				<ul>
+					<li>Source: Object Storage, select your bucket and qcow2 file</li>
+					<li>Image type: <strong>QCOW2</strong></li>
+					<li>Launch mode: <strong>Paravirtualized</strong></li>
+				</ul>
+			</article>
+
+			<article>
+				<h3><span class="step-number">4</span> Configure Image</h3>
+				<p>After import completes, edit the image:</p>
+				<ul>
+					<li><strong>Edit Details</strong> → Select only <kbd>VM.Standard.A1.Flex</kbd></li>
+					<li><strong>Edit Image Capabilities</strong> → Unselect BIOS (keep UEFI only)</li>
+				</ul>
+			</article>
+
+			<article>
+				<h3><span class="step-number">5</span> Launch Instance</h3>
+				<p>Create a new instance using your custom image on an Ampere shape. Oracle's "Always Free" tier includes 4 OCPUs + 24 GB RAM of Ampere A1.</p>
+			</article>
+
+			<article>
+				<h3><span class="step-number">6</span> Access RouterOS</h3>
+				<p>Connect to the instance's public IP:</p>
+				<pre><code># SSH (change default password immediately!)
+ssh admin@&lt;public-ip&gt;
+
+# WebFig
+open http://&lt;public-ip&gt;
+
+# REST API
+curl -u admin: http://&lt;public-ip&gt;/rest/system/resource</code></pre>
+				<p><mark>Default credentials: <code>admin</code> with no password. Change immediately.</mark></p>
+			</article>
+		</section>
+
+		<section>
+			<h2>Automated Setup</h2>
+			<p>Use our CLI scripts to automate the entire process:</p>
+			<pre><code># Clone and set up
+git clone https://github.com/tikoci/chr-armed.git
+cd chr-armed
+bun install
+cp .env.example .env  # Fill in your OCI credentials
+
+# Full pipeline: download → convert → upload → import → configure
+make provision CHR_VERSION=stable</code></pre>
+		</section>
+	</main>
+
+	<footer class="container">
+		<small>
+			<a href="https://github.com/tikoci">tikoci</a> ·
+			Not affiliated with MikroTik ·
+			<a href="https://help.mikrotik.com/docs/spaces/ROS/pages/18350234/">CHR Documentation</a>
+		</small>
+	</footer>
+
+	<script>
+		// Fetch latest versions and build download table
+		async function loadVersions() {
+			const container = document.getElementById("images-list");
+			try {
+				// Try to load from GitHub API (releases)
+				const resp = await fetch("https://api.github.com/repos/tikoci/chr-armed/releases?per_page=10");
+				if (!resp.ok) throw new Error(`GitHub API: ${resp.status}`);
+				const releases = await resp.json();
+
+				if (releases.length === 0) {
+					container.innerHTML = "<p>No releases yet. Check back soon!</p>";
+					return;
+				}
+
+				let html = "<table><thead><tr><th>Version</th><th>Channel</th><th>Download</th></tr></thead><tbody>";
+				for (const rel of releases) {
+					const qcow2 = rel.assets?.find(a => a.name.endsWith(".qcow2"));
+					if (qcow2) {
+						html += `<tr>
+							<td>${rel.name}</td>
+							<td>${rel.body?.match(/Channel: (\w[\w-]*)/)?.[1] || "—"}</td>
+							<td><a href="${qcow2.browser_download_url}" role="button" class="outline">QCOW2</a></td>
+						</tr>`;
+					}
+				}
+				html += "</tbody></table>";
+				container.innerHTML = html;
+			} catch {
+				container.innerHTML = "<p>Download from <a href='https://github.com/tikoci/chr-armed/releases'>GitHub Releases</a>.</p>";
+			}
+		}
+		loadVersions();
+	</script>
+</body>
+</html>

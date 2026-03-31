@@ -1,0 +1,113 @@
+# chr-armed — GitHub Actions
+
+name: build
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "RouterOS channel"
+        required: true
+        type: choice
+        options:
+          - stable
+          - long-term
+          - testing
+          - development
+        default: stable
+      upload_oracle:
+        description: "Upload to Oracle bucket"
+        required: false
+        type: boolean
+        default: true
+
+  # Future: trigger on new RouterOS versions via schedule or repository_dispatch
+  # schedule:
+  #   - cron: "0 */6 * * *"
+
+permissions:
+  contents: write
+
+env:
+  CHR_VERSION: ${{ inputs.channel || 'stable' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install
+
+      - name: Install qemu-utils
+        run: sudo apt-get install -y qemu-utils
+
+      - name: Resolve version
+        id: version
+        run: |
+          VERSION=$(bun run src/cli.ts version ${{ env.CHR_VERSION }})
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "RouterOS ${{ env.CHR_VERSION }}: $VERSION"
+
+      - name: Convert image
+        run: make convert CHR_VERSION=${{ env.CHR_VERSION }}
+
+      - name: Upload to Oracle
+        if: inputs.upload_oracle
+        env:
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_COMPARTMENT_ID: ${{ secrets.OCI_COMPARTMENT_ID }}
+        run: make upload CHR_VERSION=${{ env.CHR_VERSION }}
+
+      - name: Import as OCI custom image
+        if: inputs.upload_oracle
+        env:
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_COMPARTMENT_ID: ${{ secrets.OCI_COMPARTMENT_ID }}
+        run: make import-image CHR_VERSION=${{ env.CHR_VERSION }}
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: CHR ${{ steps.version.outputs.version }} ARM64
+          body: |
+            RouterOS CHR ${{ steps.version.outputs.version }} ARM64 QCOW2 image.
+
+            Channel: ${{ env.CHR_VERSION }}
+
+            ## Usage on Oracle Cloud
+            1. Download the `.qcow2` file
+            2. Upload to an Oracle Object Storage bucket
+            3. Import as custom image (QCOW2, Paravirtualized, UEFI)
+            4. Restrict shape to `VM.Standard.A1.Flex`
+            5. Launch instance
+
+            See [documentation](https://${{ github.repository_owner }}.github.io/chr-armed/) for detailed instructions.
+          files: |
+            Machines/chr-${{ steps.version.outputs.version }}-arm64.qcow2
+          draft: false
+          prerelease: false
+          make_latest: true
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install
+      - run: bun test
