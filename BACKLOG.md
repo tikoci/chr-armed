@@ -61,8 +61,8 @@ Parking lot for future work, ideas, and experiments. Items here are not committe
 
 ## Known Technical Debt
 
-- `console.ts` has a 45-second hardcoded boot wait before attempting serial console login — should detect boot-ready state instead
+- ~~`console.ts` has a 45-second hardcoded boot wait~~ → Fixed: smart boot wait with periodic Enter + prompt detection (9caba26)
 - `provision.ts` generates RouterOS commands as strings — could use a structured .rsc builder
-- Error handling in CLI could be more user-friendly (currently throws raw errors)
-- No cleanup on provision failure (instance stays running if console commands fail)
+- ~~Error handling in CLI could be more user-friendly~~ → Fixed: actionable hints for common OCI errors (9caba26)
+- ~~No cleanup on provision failure~~ → Fixed: `--cleanup-on-failure` terminates instance on error (9caba26)
 - Download uses `curl` fallback for large files (Bun.write bug) — revisit when Bun fixes streaming writes
