@@ -151,8 +151,23 @@ The `rosetta` MCP server provides RouterOS documentation search — use it for a
 
 ## Risks & Unknowns
 
-- **Oracle Cloud free tier limits:** A1.Flex allows up to 4 OCPUs + 24 GB RAM total across all free instances — CHR needs only 1 OCPU + 1 GB
-- **Bucket public access:** Unknown whether Oracle allows public pre-authenticated requests (PARs) for bucket objects, or if users must store images in their own tenancy
-- **Image capabilities API:** The "unselect BIOS" and "restrict to A1.Flex" steps may require specific OCI API calls not well-documented for CLI automation
-- **No cloud-init:** RouterOS doesn't support cloud-init — first-boot configuration must use RouterOS scripting or manual setup via default credentials
-- **OCI SDK for Bun:** The official `oci-sdk` is Node.js — verify Bun compatibility or use the REST API directly with OCI request signing
+### Resolved ✅
+
+- ~~OCI SDK for Bun~~ — Decided against. Raw REST API with manual request signing works. See `src/oracle/auth.ts`.
+- ~~No cloud-init~~ — Solved via OCI serial console with prompt-detection-based first-boot flow. See `src/oracle/console.ts` and `OCI.md`.
+- ~~Image capabilities API~~ — Shape compatibility works via REST API. BIOS unselect not yet automated but not blocking.
+
+### Active ⚠️
+
+- **ARM64 capacity:** A1.Flex "Out of host capacity" in us-sanjose-1. x86 E2.1.Micro is the testing fallback.
+- **Bucket public access:** Unknown whether PARs enable cross-tenancy image sharing.
+- **SSH key via console:** Long key strings may hit serial terminal line buffer limits — untested.
+- **Free tier limits:** A1.Flex: 4 OCPUs + 24 GB RAM total. E2.1.Micro: 2 instances. CHR needs minimal resources.
+
+### Hard-Won Lessons (See Also: `.github/skills/oci-chr-provisioning.md`)
+
+- Use `\r` not `\r\n` on serial console PTY (see DESIGN.md, commit 6f23295)
+- Prompt detection over fixed delays for console interaction
+- OCI console SSH requires `ssh-rsa` host key algorithm enabled
+- `Bun.write(path, Response)` hangs on files >20MB — use `arrayBuffer()` first
+- Fixed shapes reject `shapeConfig` in launch body — only Flex shapes need it

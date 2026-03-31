@@ -30,41 +30,45 @@ Automate the end-to-end workflow for running MikroTik RouterOS CHR on Oracle Clo
 
 ## Architecture
 
-### Directory Layout (Planned)
+### Directory Layout
 
 ```
 chr-armed/
-├── CLAUDE.md, DESIGN.md, BACKLOG.md
+├── CLAUDE.md, DESIGN.md, BACKLOG.md, OCI.md
 ├── Makefile                    # Primary orchestrator
 ├── package.json                # Bun scripts, dependencies
 ├── biome.json                  # Linter/formatter config
-├── .env.example                # Template for Oracle credentials
 ├── src/
+│   ├── cli.ts                  # CLI dispatcher (all commands)
 │   ├── convert.ts              # Image download + raw→qcow2 conversion
-│   ├── oracle/
-│   │   ├── auth.ts             # OCI request signing
-│   │   ├── bucket.ts           # Object Storage operations
-│   │   ├── image.ts            # Custom image import + configuration
-│   │   └── instance.ts         # Instance launch + management
-│   └── versions.ts             # RouterOS version channel resolution
+│   ├── provision.ts            # RouterOS config orchestrator
+│   ├── versions.ts             # Version channel resolution + arch support
+│   └── oracle/
+│       ├── auth.ts             # OCI request signing (RSA-SHA256)
+│       ├── bucket.ts           # Object Storage operations
+│       ├── console.ts          # Serial console SSH + first-boot flow
+│       ├── image.ts            # Custom image import + shape config
+│       ├── instance.ts         # Instance launch + management
+│       ├── network.ts          # VCN/subnet/IGW/security list lifecycle
+│       └── index.ts            # Re-exports
 ├── scripts/
-│   ├── setup-oracle.sh         # One-time Oracle account/bucket setup guide
-│   └── deploy-chr.sh           # End-user script: upload → import → launch
+│   ├── test-provision.ts       # E2E provisioning test
+│   └── test-oci-connection.ts  # OCI API connectivity test
 ├── test/
-│   ├── convert.test.ts         # Unit: image conversion logic
-│   ├── oracle.test.ts          # Unit: OCI API request building
+│   ├── convert.test.ts         # Unit: image conversion
+│   ├── oracle.test.ts          # Unit: OCI API signing
+│   ├── versions.test.ts        # Unit: version resolution
 │   └── integration/
-│       └── provision.test.ts   # Integration: real Oracle Cloud operations
+│       └── oracle.test.ts      # Integration: real OCI operations
 ├── site/                       # GitHub Pages (Pico CSS)
-│   └── index.html              # Docs + image download links
+│   └── index.html
 ├── Lab/                        # Experiments (git-tracked scripts, git-ignored artifacts)
-│   └── oracle-setup/
-│       └── NOTES.md
 └── .github/
     ├── copilot-instructions.md
+    ├── skills/
+    │   └── oci-chr-provisioning.md  # Copilot skill: OCI+CHR patterns
     └── workflows/
-        ├── build.yaml          # Convert + publish on new RouterOS version
-        └── test.yaml           # Integration test suite
+        └── test.yaml           # CI (lint + unit tests)
 ```
 
 ### Image Pipeline
@@ -92,10 +96,14 @@ https://download.mikrotik.com/routeros/<ver>/chr-<ver>-arm64.img.zip
 3. Restrict image shape compatibility to `VM.Standard.A1.Flex`
 4. Disable BIOS boot (UEFI only)
 
-**End-user provisioning** (our scripts help with this):
-1. User runs our setup/deploy script with their OCI credentials
-2. Script creates instance from our published image (or imports from their own bucket)
-3. CHR boots with default `admin`/(blank) credentials on the instance's VNIC IP
+**End-user provisioning** (automated via `make provision`):
+1. Lock security list (no public ingress during boot)
+2. Launch instance from custom image
+3. Connect via OCI serial console (private SSH, no public network)
+4. Handle RouterOS first-boot (login, license, password change)
+5. Configure user, SSH key, firewall via console commands
+6. Open requested ports on security list
+7. CHR is hardened and accessible with generated credentials
 
 ## Key Technical Details
 
