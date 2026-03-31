@@ -87,16 +87,31 @@ export async function ensureVmimportRole(
 		console.log("  Updated role policy for bucket:", bucketName);
 		return;
 	} catch (err: unknown) {
-		if ((err as { name?: string }).name !== "NoSuchEntity") throw err;
+		const errName = (err as { name?: string }).name;
+		if (errName !== "NoSuchEntity" && errName !== "NoSuchEntityException") throw err;
 	}
 
 	console.log("Creating vmimport IAM role...");
-	await iam.send(
-		new CreateRoleCommand({
-			RoleName: VMIMPORT_ROLE_NAME,
-			AssumeRolePolicyDocument: VMIMPORT_TRUST_POLICY,
-		}),
-	);
+	try {
+		await iam.send(
+			new CreateRoleCommand({
+				RoleName: VMIMPORT_ROLE_NAME,
+				AssumeRolePolicyDocument: VMIMPORT_TRUST_POLICY,
+			}),
+		);
+	} catch (err: unknown) {
+		const errName = (err as { name?: string }).name;
+		if (errName === "AccessDenied" || errName === "AccessDeniedException" ||
+			(err as { message?: string }).message?.includes("not authorized")) {
+			console.error("✗ IAM user lacks permission to create roles.");
+			console.error("  The vmimport role must be created by an account admin (root or IAM admin).");
+			console.error("  See: https://docs.aws.amazon.com/vm-import/latest/userguide/required-permissions.html");
+			console.error(`\n  Required trust policy:\n${VMIMPORT_TRUST_POLICY}`);
+			console.error(`\n  Required role policy for bucket ${bucketName}:\n${vmimportRolePolicy(bucketName)}`);
+			return;
+		}
+		throw err;
+	}
 
 	await iam.send(
 		new PutRolePolicyCommand({
