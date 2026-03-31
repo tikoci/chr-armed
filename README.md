@@ -62,7 +62,9 @@ curl -fsSL https://bun.sh/install | bash
 brew install awscli      # macOS
 ```
 
-**AWS account** with an IAM user that has EC2 + S3 permissions. See [AWS.md](AWS.md) for details.
+**AWS account** with IAM setup done by root — see [AWS.md](AWS.md#root-setup-one-time-5-minutes):
+1. Create `vmimport` service role (required by AWS image import)
+2. Create IAM user with: `AmazonEC2FullAccess` + `AmazonS3FullAccess` + `AmazonEC2InstanceConnectFullAccess`
 
 ### 2. Configure Credentials
 
@@ -145,7 +147,7 @@ See [DESIGN.md](DESIGN.md) for architectural decisions, [OCI.md](OCI.md) for OCI
 
 **"CredentialsProviderError" (AWS)** — Run `aws configure` to set up `~/.aws/credentials`.
 
-**vmimport role creation fails (AWS)** — IAM user needs IAM permissions, or have an admin create the role. Run `setup-aws` for the exact policy JSON.
+**vmimport role missing (AWS)** — This is a one-time root/admin task. See [AWS.md](AWS.md#root-setup-one-time-5-minutes) for the exact steps.
 
 **Serial console hangs** — OCI requires `ssh-rsa` algorithm support; AWS ephemeral keys expire in 60s.
 

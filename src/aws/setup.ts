@@ -103,11 +103,13 @@ export async function ensureVmimportRole(
 		const errName = (err as { name?: string }).name;
 		if (errName === "AccessDenied" || errName === "AccessDeniedException" ||
 			(err as { message?: string }).message?.includes("not authorized")) {
-			console.error("✗ IAM user lacks permission to create roles.");
-			console.error("  The vmimport role must be created by an account admin (root or IAM admin).");
-			console.error("  See: https://docs.aws.amazon.com/vm-import/latest/userguide/required-permissions.html");
-			console.error(`\n  Required trust policy:\n${VMIMPORT_TRUST_POLICY}`);
-			console.error(`\n  Required role policy for bucket ${bucketName}:\n${vmimportRolePolicy(bucketName)}`);
+			console.error("✗ IAM user lacks permission to create roles (expected — this is a root/admin task).");
+			console.error("  Have your account admin create the vmimport role. See AWS.md → Root Setup.");
+			console.error("  Or run these commands as root/admin:\n");
+			console.error(`  aws iam create-role --role-name vmimport \\`);
+			console.error(`    --assume-role-policy-document '${VMIMPORT_TRUST_POLICY}'`);
+			console.error(`  aws iam put-role-policy --role-name vmimport --policy-name vmimport \\`);
+			console.error(`    --policy-document '${vmimportRolePolicy(bucketName)}'`);
 			return;
 		}
 		throw err;

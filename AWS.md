@@ -20,25 +20,93 @@
 
 ## Account Setup
 
+All IAM setup is done **once** as root/admin. After that, the IAM user needs no special privileges beyond its assigned policies.
+
 ### Create an AWS Account
 
 1. Go to [aws.amazon.com](https://aws.amazon.com/) and create an account
-2. Sign in to the [AWS Console](https://console.aws.amazon.com/)
-3. Create an IAM user for programmatic access (don't use root credentials)
+2. Sign in to the [AWS Console](https://console.aws.amazon.com/) as root
 
-### Create an IAM User
+### Root Setup (one-time, ~5 minutes)
 
-1. Go to **IAM** → **Users** → **Create user**
-2. Name it (e.g., `chr-armed` or your username)
-3. Attach policies:
-   - `AmazonEC2FullAccess` — for instances, images, security groups
-   - `AmazonS3FullAccess` — for image upload
-   - `IAMFullAccess` — for vmimport role creation (optional, can be done by root)
-4. Create an **access key** (CLI type) and save the CSV
+Do all of this as root or an IAM admin. The IAM user never needs IAM permissions itself.
+
+#### Step 1: Create the vmimport Service Role
+
+AWS VM Import requires a service role named exactly `vmimport`. This is an AWS requirement — ImportSnapshot won't work without it.
+
+Go to **IAM** → **Roles** → **Create role**:
+
+1. **Trusted entity type**: Custom trust policy
+2. **Trust policy** (paste this):
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": { "Service": "vmie.amazonaws.com" },
+    "Action": "sts:AssumeRole",
+    "Condition": { "StringEquals": { "sts:ExternalId": "vmimport" } }
+  }]
+}
+```
+3. **Role name**: `vmimport` (must be exactly this)
+4. After creation, go to the role → **Add permissions** → **Create inline policy** → JSON:
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetBucketLocation", "s3:GetObject", "s3:ListBucket"],
+      "Resource": ["arn:aws:s3:::chr-armed-*", "arn:aws:s3:::chr-armed-*/*"]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["ec2:ModifySnapshotAttribute", "ec2:CopySnapshot", "ec2:RegisterImage", "ec2:Describe*"],
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+Or via CLI:
+```bash
+aws iam create-role --role-name vmimport --assume-role-policy-document file://vmimport-trust.json
+aws iam put-role-policy --role-name vmimport --policy-name vmimport --policy-document file://vmimport-policy.json
+```
 
 > [!NOTE]
-> If you skip IAMFullAccess, the `setup-aws` command will print the JSON policies needed.
-> An account admin can create the vmimport role manually.
+> The `chr-armed setup-aws` command will also print these exact policies if it detects the role is missing.
+
+#### Step 2: Create IAM User
+
+Go to **IAM** → **Users** → **Create user**:
+
+1. **Name**: e.g., `chr-armed` or your username
+2. **Attach policies directly** — add these three AWS managed policies:
+
+| Policy | Purpose |
+|--------|---------|
+| `AmazonEC2FullAccess` | Instances, images, security groups, serial console |
+| `AmazonS3FullAccess` | Image upload to S3 |
+| `AmazonEC2InstanceConnectFullAccess` | Serial console SSH key push |
+
+3. Create an **access key** (select "Command Line Interface") and save the CSV
+
+That's it. No IAM permissions on the user — the vmimport role is a separate service role that AWS uses internally.
+
+> [!IMPORTANT]
+> `AmazonEC2InstanceConnectFullAccess` is easy to miss — without it, the serial console
+> provisioning will fail with `AccessDenied` on `SendSerialConsoleSSHPublicKey`.
+
+#### Step 3: Verify (as the IAM user)
+
+```bash
+aws configure   # enter the access key from step 2
+chr-armed setup-aws --provider=aws
+# Should show: ✓ vmimport IAM role exists / ✓ EC2 serial console access enabled
+```
 
 ### Region Selection
 
@@ -139,25 +207,17 @@ Both architectures use Nitro instances (KVM hypervisor), which is exactly what R
 
 ## One-Time AWS Setup
 
-Before your first deployment, run:
+After the root setup above, run as the IAM user:
 
 ```bash
 chr-armed setup-aws --provider=aws
 ```
 
-This does two things:
+This verifies:
+1. **vmimport role exists** — confirms the role created by root is in place
+2. **Serial console enabled** — enables EC2 serial console at the account level
 
-### 1. vmimport IAM Role
-
-AWS VM Import requires a service role named `vmimport` trusted by `vmie.amazonaws.com`.
-This role allows the import service to read from your S3 bucket and create EBS snapshots.
-
-If your IAM user has `IAMFullAccess`, the command creates it automatically.
-If not, it prints the trust policy and role policy JSON — give these to your account admin.
-
-### 2. EC2 Serial Console Access
-
-Enables serial console access at the account level. Required for RouterOS first-boot provisioning.
+If the vmimport role is missing, it prints the exact JSON policies for your admin to create it.
 
 ## Step-by-Step Deployment
 
@@ -286,11 +346,12 @@ Same security-first model as OCI:
 
 ## Known Gotchas
 
-### vmimport Role Requires Root/Admin
+### vmimport Role is Created by Root
 
-The `vmimport` IAM role must be created by an account admin. Regular IAM users
-with only EC2+S3 permissions can't create IAM roles. Run `setup-aws` to see the
-exact JSON policies needed, then ask your admin to create the role.
+The `vmimport` service role is a one-time root/admin task, not something the IAM user
+creates. If you see `setup-aws` report the role is missing, have your admin follow
+the [Root Setup](#root-setup-one-time-5-minutes) steps. The command prints the exact
+JSON policies needed.
 
 ### ImportSnapshot is Slow
 
