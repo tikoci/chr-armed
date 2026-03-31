@@ -440,10 +440,10 @@ The t3.micro free tier (x86) is excellent for testing but limited to 12 months.
 | Step | ARM64 | x86 |
 |------|-------|-----|
 | S3 upload | ✅ | ✅ |
-| ImportSnapshot → AMI | ✅ `ami-0c95ce18e75407441` | testing... |
-| Launch instance | ❌ boots then shuts down in ~10s | testing... |
-| Serial console provision | ❌ blocked (instance stops) | pending |
-| SSH connect | ❌ | pending |
+| ImportSnapshot → AMI | ✅ `ami-0c95ce18e75407441` | ✅ `ami-0d5bdef59da5ba12c` |
+| Launch instance | ❌ boots then shuts down in ~10s | ✅ t3.micro stays running |
+| Serial console provision | ❌ blocked (instance stops) | ✅ password + SSH key |
+| SSH connect | ❌ | ✅ key auth verified |
 
 > [!NOTE]
 > ARM64 failure is due to missing ENA/NVMe drivers on the generic CHR image.
