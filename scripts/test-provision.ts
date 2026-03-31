@@ -8,9 +8,9 @@
  * 1. Lock down security list (no public ingress)
  * 2. Launch instance (shape chosen by arch)
  * 3. Create serial console connection
- * 4. Smart boot wait + send RouterOS config
- * 5. Open SSH port
- * 6. Verify SSH access with new credentials
+ * 4. Smart boot wait + send RouterOS config via serial console
+ * 5. Open SSH + WebFig + API ports
+ * 6. Verify REST API access with new credentials
  * 7. Terminate + cleanup
  *
  * Usage:
@@ -42,70 +42,76 @@ if (!IMAGE_ID) {
 	process.exit(1);
 }
 
+const arch = process.argv.includes("--arch=arm64") ? "arm64" : "x86";
+const shape = arch === "x86" ? "VM.Standard.E2.1.Micro" : "VM.Standard.A1.Flex";
+const flexConfig = arch === "arm64" ? { ocpus: 1, memoryInGBs: 1 } : {};
+
+console.log(`\n=== E2E Provision Test (${arch}, ${shape}) ===\n`);
+
 const creds = loadCredentials();
+let instanceId: string | undefined;
 
 try {
 	// Step 1: Lock down security list
-	console.log("\n=== Step 1: Lock down security list ===");
+	console.log("Step 1: Lock down security list");
 	const stack = await setupNetwork(creds);
 	await setLockedDownRules(creds, stack.securityListId);
 	console.log("✓ Security list locked (no public ingress)");
 
-	// Step 2: Launch x86 instance
-	console.log("\n=== Step 2: Launch x86 instance ===");
+	// Step 2: Launch instance
+	console.log(`\nStep 2: Launch ${arch} instance`);
 	const ads = await listAvailabilityDomains(creds);
-	const instanceId = await launchInstance(creds, {
+	instanceId = await launchInstance(creds, {
 		imageId: IMAGE_ID,
-		displayName: "chr-provision-test",
+		displayName: `chr-provision-test-${arch}`,
 		availabilityDomain: ads[0].name,
 		subnetId: stack.subnetId,
-		shape: "VM.Standard.E2.1.Micro",
+		shape,
+		...flexConfig,
 	});
-	const instance = await waitForInstance(creds, instanceId);
+	await waitForInstance(creds, instanceId);
 	const publicIp = await getInstancePublicIp(creds, instanceId);
 	console.log(`✓ Instance running: ${instanceId}`);
 	console.log(`  Public IP: ${publicIp}`);
 
 	// Step 3: Create serial console connection
-	console.log("\n=== Step 3: Serial console connection ===");
+	console.log("\nStep 3: Serial console connection");
 	const sshPubKey = findDefaultSshPublicKey();
 	if (!sshPubKey) throw new Error("No SSH public key found in ~/.ssh/");
 
 	const conn = await createConsoleConnection(creds, instanceId, sshPubKey);
 	const activeConn = await waitForConsoleConnection(creds, conn.id);
 	console.log(`✓ Console connection active: ${conn.id}`);
-	console.log(`  Connection string: ${activeConn.connectionString.slice(0, 80)}...`);
 
-	// Step 4: Wait for RouterOS boot, then configure
-	console.log("\n=== Step 4: Configure RouterOS via console ===");
-	console.log("Waiting 45s for RouterOS to boot...");
-	await Bun.sleep(45_000);
+	// Step 4: Configure RouterOS via serial console
+	// No hardcoded boot wait — sendConsoleCommands polls for Login: prompt
+	console.log("\nStep 4: Configure RouterOS via serial console");
 
 	const password = "ChrTest1234!";
 	const script = generateProvisionScript("chr", password, sshPubKey);
 	const commands = script.split("\n").filter((l) => l && !l.startsWith("#"));
-	console.log(`Sending ${commands.length} commands...`);
+	console.log(`Sending ${commands.length} commands (waiting for boot)...`);
 
 	const output = await sendConsoleCommands(activeConn.connectionString, commands, {
 		adminPassword: password,
 		firstBoot: true,
+		loginTimeoutMs: 120_000,
 	});
 	console.log(`Console output (last 800 chars):\n${output.slice(-800)}`);
 
 	const provisioned = output.includes("CHR-ARMED-PROVISIONED") || output.includes("CHR-ARMED-DONE");
 	console.log(provisioned ? "✓ Provisioning verified" : "⚠ Could not verify provisioning marker");
 
-	// Step 5: Open SSH + WebFig ports
-	console.log("\n=== Step 5: Open ports ===");
+	// Step 5: Open ports
+	console.log("\nStep 5: Open ports");
 	await setOpenRules(creds, stack.securityListId, ["ssh", "webfig", "api"]);
 	console.log("✓ Ports opened");
 
 	// Step 6: Verify access via REST API
-	console.log("\n=== Step 6: Verify access ===");
+	console.log("\nStep 6: Verify REST API access");
 	console.log("Waiting 15s for security list propagation...");
 	await Bun.sleep(15_000);
 
-	// Try REST API with new user credentials
 	const restUrl = `http://${publicIp}/rest/system/resource`;
 	console.log(`Testing REST: ${restUrl}`);
 	try {
@@ -122,23 +128,33 @@ try {
 			console.log(`⚠ REST returned ${restResp.status} (may need more time)`);
 		}
 	} catch (e: unknown) {
-		console.log(`⚠ REST connection failed (expected if ports locked): ${(e as Error).message}`);
+		console.log(`⚠ REST connection failed: ${(e as Error).message}`);
 	}
 
 	// Cleanup
-	console.log("\n=== Cleanup ===");
+	console.log("\nCleanup:");
 	await deleteConsoleConnection(creds, conn.id);
 	console.log("✓ Console connection deleted");
 
 	await terminateInstance(creds, instanceId);
+	instanceId = undefined;
 	console.log("✓ Instance terminated");
 
-	// Restore full access on security list
 	await setOpenRules(creds, stack.securityListId, ["ssh", "webfig", "winbox", "api"]);
 	console.log("✓ Security list restored");
 
-	console.log("\n=== PROVISION TEST COMPLETE ===");
+	console.log(`\n=== ${arch.toUpperCase()} PROVISION TEST COMPLETE ===`);
 } catch (err) {
 	console.error("\n❌ Test failed:", err);
+	// Cleanup on failure — don't leave orphaned instances
+	if (instanceId) {
+		console.log("Terminating orphaned instance...");
+		try {
+			await terminateInstance(creds, instanceId);
+			console.log("✓ Instance terminated");
+		} catch {
+			console.error(`⚠ Manual cleanup needed: ${instanceId}`);
+		}
+	}
 	process.exit(1);
 }
