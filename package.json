@@ -1,8 +1,31 @@
 {
 	"name": "chr-armed",
 	"version": "0.1.0",
-	"description": "ARM64 CHR images for Oracle Cloud and QCOW2 distribution",
+	"description": "Deploy MikroTik RouterOS CHR on Oracle Cloud — ARM64 and x86, free tier",
 	"type": "module",
+	"bin": {
+		"chr-armed": "src/cli.ts"
+	},
+	"files": [
+		"src/",
+		"OCI.md",
+		"README.md",
+		"LICENSE"
+	],
+	"keywords": [
+		"mikrotik",
+		"routeros",
+		"chr",
+		"oracle-cloud",
+		"oci",
+		"arm64",
+		"aarch64"
+	],
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/tikoci/chr-armed.git"
+	},
+	"license": "MIT",
 	"scripts": {
 		"build": "make",
 		"lint": "biome check .",

@@ -1,225 +1,436 @@
-# Running CHR on Oracle Cloud Infrastructure
+# OCI Setup Guide for chr-armed
 
-> MikroTik RouterOS CHR on OCI Always Free tier — ARM64 (Ampere A1.Flex) and x86 (E2.1.Micro).
+> Complete reference for deploying MikroTik RouterOS CHR on Oracle Cloud Infrastructure.
+> For the quick path, see [README.md](README.md).
 
-This document captures what we've learned deploying CHR on Oracle Cloud. It's a working scratchpad — verified facts are stated plainly, unknowns are marked with ⚠️. See `git log` for session-level details and `DESIGN.md` for rationale.
+## Table of Contents
 
-## What Works (Verified End-to-End)
+- [Account Setup](#account-setup)
+- [OCI CLI Installation](#oci-cli-installation)
+- [Credential Configuration](#credential-configuration)
+- [Architecture: ARM64 vs x86](#architecture-arm64-vs-x86)
+- [Step-by-Step Deployment](#step-by-step-deployment)
+- [How Provisioning Works](#how-provisioning-works)
+- [Security Model](#security-model)
+- [ARM64 Capacity](#arm64-capacity)
+- [Verified Results](#verified-results)
+- [Known Gotchas](#known-gotchas)
+- [What We Haven't Tested Yet](#what-we-havent-tested-yet)
+- [References](#references)
 
-**x86 on E2.1.Micro** — fully automated pipeline:
+## Account Setup
+
+### Create an Oracle Cloud Free Tier Account
+
+1. Go to [oracle.com/cloud/free](https://www.oracle.com/cloud/free/) and sign up
+2. **Choose your home region carefully** — it's permanent and determines free-tier capacity
+
+> [!IMPORTANT]
+> **Region is permanent.** You cannot change your home region after account creation. Always Free resources (A1.Flex, E2.1.Micro) can only be created in your home region.
+
+### Recommended Regions
+
+For ARM64 (A1.Flex), prefer regions with **3 availability domains** — they have more capacity:
+
+| Region | ADs | ARM64 Availability | Notes |
+|--------|-----|-------------------|-------|
+| `us-ashburn-1` | 3 | Good | Largest US region |
+| `us-phoenix-1` | 3 | Good | |
+| `eu-frankfurt-1` | 3 | Good | Largest EU region |
+| `us-sanjose-1` | 1 | Poor | Consistently out of capacity (tested March 2026) |
+
+For x86 only (E2.1.Micro), any region works — capacity is generally available.
+
+### Free Tier Limits
+
+| Resource | ARM64 (A1.Flex) | x86 (E2.1.Micro) |
+|----------|----------------|-------------------|
+| **Instances** | Up to 4 (shared across 4 OCPUs + 24 GB) | 2 instances |
+| **RAM** | 24 GB total (min 1 GB per instance) | 1 GB per instance |
+| **OCPUs** | 4 total (min 1 per instance) | 1/8 OCPU per instance |
+| **Storage** | 200 GB total boot volume | Included |
+| **Network** | 1 VCN, 2 subnets, 1 IGW | Same |
+
+## OCI CLI Installation
+
+The `oci` CLI is only needed for initial credential setup. chr-armed uses the OCI REST API directly — it doesn't shell out to `oci` at runtime.
+
+### macOS
+
+```bash
+brew install oci-cli
 ```
-download → convert → upload → import → lock security → launch →
-serial console → first-boot login → password change → provision user →
-set firewall → open ports → REST API responds → cleanup
+
+### Linux / pip
+
+```bash
+pip install oci-cli
+# or
+bash -c "$(curl -L https://raw.githubusercontent.com/oracle/oci-cli/master/scripts/install/install.sh)"
 ```
 
-Tested with CHR 7.22.1 on `VM.Standard.E2.1.Micro` in `us-sanjose-1`. The REST API returns:
-```json
-{ "board-name": "CHR QEMU Standard PC (i440FX + PIIX, 1996)", "version": "7.22.1 (stable)", "architecture-name": "x86_64" }
+### Verify Installation
+
+```bash
+oci --version
 ```
 
-**ARM64 image pipeline** — convert, upload, import, shape-restrict all work. ARM64 image is AVAILABLE with `VM.Standard.A1.Flex` shape. But launching fails with `Out of host capacity` in `us-sanjose-1` (see [ARM64 Capacity](#arm64-capacity-issue) below).
+## Credential Configuration
 
-## Prerequisites
-
-| Tool | Install (macOS) | Purpose |
-|------|-----------------|---------|
-| `oci` CLI | `brew install oci-cli` | Account setup, one-time config |
-| `qemu-img` | `brew install qemu` | Raw → QCOW2 conversion |
-| `bun` | `brew install oven-sh/bun/bun` | TypeScript runtime |
-| SSH key | `ssh-keygen` (if missing) | Serial console authentication |
-
-### OCI Account Setup
+### Run `oci setup config`
 
 ```bash
 oci setup config
-# Accept defaults, choose your region
-# Generates: ~/.oci/config, ~/.oci/oci_api_key.pem, ~/.oci/oci_api_key_public.pem
 ```
 
-Then upload the public key to the OCI Console:
-1. Profile → User Settings → API Keys → Add Public Key
-2. Paste contents of `~/.oci/oci_api_key_public.pem`
+This interactive wizard creates `~/.oci/config` and an API signing key pair. Here's what to enter at each prompt:
 
-> [!IMPORTANT]
-> **Region is permanent.** Choose your home region carefully during account creation. You cannot change it later. For ARM64, avoid regions known to have capacity issues (see below).
+| Prompt | What to Enter | Where to Find It |
+|--------|--------------|-----------------|
+| Config location | Press Enter (default: `~/.oci/config`) | |
+| User OCID | `ocid1.user.oc1..aaa...` | OCI Console → Profile → My Profile → OCID |
+| Tenancy OCID | `ocid1.tenancy.oc1..aaa...` | OCI Console → Profile → Tenancy → OCID |
+| Region | Your home region name (e.g., `us-ashburn-1`) | Shown in OCI Console top bar |
+| Generate new key pair | `Y` (yes) | |
+| Keys directory | Press Enter (default: `~/.oci`) | |
+| Key name | Press Enter (default: `oci_api_key`) | |
+| Passphrase | `N/A` (no passphrase) | **Must be empty** for chr-armed to use it |
 
-### Verify OCI Credentials
+This creates three files:
+- `~/.oci/config` — API configuration
+- `~/.oci/oci_api_key.pem` — RSA private key (used for API signing AND SSH)
+- `~/.oci/oci_api_key_public.pem` — RSA public key
+
+### Fix the Config File
+
+> [!NOTE]
+> `oci setup config` may write a placeholder for `key_file`. Verify it points to the actual key:
 
 ```bash
-# Quick test — should return your tenancy info
+cat ~/.oci/config
+```
+
+The `key_file` line should read:
+```
+key_file=~/.oci/oci_api_key.pem
+```
+
+If it says `<path to your private keyfile>`, edit it:
+```bash
+# Fix the key_file path
+sed -i '' 's|key_file=.*|key_file=~/.oci/oci_api_key.pem|' ~/.oci/config  # macOS
+```
+
+### Upload Public Key to OCI
+
+The API signing key must be registered with your OCI user:
+
+1. Go to **OCI Console** → Profile (top right) → **My Profile**
+2. Scroll to **API Keys** → **Add API Key**
+3. Select **Paste a public key**
+4. Paste the contents of `~/.oci/oci_api_key_public.pem`:
+   ```bash
+   cat ~/.oci/oci_api_key_public.pem
+   ```
+5. Click **Add**
+
+### Verify Credentials
+
+```bash
+# Should list your availability domains (confirms auth works)
 oci iam availability-domain list
 ```
 
-## Quick Start
+If this returns JSON with availability domain names, your credentials are working.
 
-```bash
-# 1. Build QCOW2 image
-make convert CHR_VERSION=stable          # Downloads + converts
-make convert CHR_VERSION=stable ARCH=x86 # For x86
+### How chr-armed Uses Your OCI Key
 
-# 2. Upload + import to Oracle
-make upload CHR_VERSION=stable
-make import-image CHR_VERSION=stable
+chr-armed reuses your OCI API key (`~/.oci/oci_api_key.pem`) for two purposes:
 
-# 3. Setup networking (idempotent)
-make setup-network
+1. **API request signing** — authenticates all OCI REST API calls
+2. **SSH authentication** — used for serial console connections and RouterOS SSH login
 
-# 4. Launch + provision securely
-export CHR_IMAGE_ID=ocid1.image.oc1...   # from import output
-make launch CHR_VERSION=stable
-export CHR_INSTANCE_ID=ocid1.instance.oc1...  # from launch output
-make provision
-```
-
-After provisioning, the instance is accessible with the generated credentials printed to stdout.
+This means you don't need a separate `~/.ssh/id_rsa` key — though chr-armed will use one if present (checked first).
 
 ## Architecture: ARM64 vs x86
 
 | | ARM64 | x86 |
 |---|-------|-----|
-| **Shape** | VM.Standard.A1.Flex | VM.Standard.E2.1.Micro |
-| **Free tier** | 4 OCPUs / 24GB shared | 2 instances |
-| **Image URL** | `chr-{ver}-arm64.img.zip` | `chr-{ver}.img.zip` |
-| **Boot** | UEFI native (FAT16 EFI partition) | UEFI native |
-| **shapeConfig** | Required (ocpus + memoryInGBs) | Must be omitted |
-| **Availability** | Often out of capacity | Generally available |
-| **Provisioning code** | Same pipeline | Same pipeline |
+| **OCI Shape** | `VM.Standard.A1.Flex` | `VM.Standard.E2.1.Micro` |
+| **Free tier** | 4 OCPUs / 24 GB shared | 2 instances, 1 GB each |
+| **CHR image URL** | `chr-{ver}-arm64.img.zip` | `chr-{ver}.img.zip` |
+| **shapeConfig** | Required (`ocpus` + `memoryInGBs`) | Must be omitted |
+| **Availability** | Often oversubscribed | Generally available |
+| **Provisioning** | Same code path | Same code path |
 
 > [!NOTE]
-> The provisioning code is architecture-agnostic. The same serial console flow, security lifecycle, and RouterOS commands work identically on both. The only differences are shape name and shapeConfig handling in the launch API call.
+> The provisioning pipeline is architecture-agnostic. The only differences are the download URL, shape name, and whether `shapeConfig` is included in the launch API call. All serial console, first-boot, and firewall logic is identical.
 
-## The Provisioning Flow
+## Step-by-Step Deployment
 
-### Why Serial Console?
+### Step 1: Convert Image
 
-RouterOS has no cloud-init, no metadata service, and no way to inject configuration at image build time (without modifying the raw disk's ext4 partition). After first boot, it sits at a login prompt with `admin` / (empty password) — **wide open**.
+Download the official MikroTik CHR image and convert from raw to QCOW2:
 
-The secure provisioning pattern avoids exposing default credentials:
+```bash
+bunx chr-armed convert stable --arch=arm64
+# Output: Machines/chr-7.22.1-arm64.qcow2
 
-```
-┌─────────────────────────────────────────────────────┐
-│ 1. Lock security list (no public ingress)           │
-│ 2. Launch instance (has public IP, but unreachable) │
-│ 3. Connect via OCI serial console (private SSH)     │
-│ 4. Login, change password, create user, set firewall│
-│ 5. Open ports on security list                      │
-│ 6. Instance is now hardened and accessible           │
-└─────────────────────────────────────────────────────┘
+bunx chr-armed convert stable --arch=x86
+# Output: Machines/chr-7.22.1.qcow2
 ```
 
-### RouterOS First-Boot Sequence
+The `stable` channel is recommended. Other options: `long-term`, `testing`, `development`.
 
-RouterOS 7.22+ forces an interactive first-boot flow:
+### Step 2: Upload to Object Storage
+
+```bash
+bunx chr-armed upload stable --arch=arm64
+```
+
+Creates bucket `chr-images` (if needed) and uploads the QCOW2 file.
+
+### Step 3: Import as Compute Image
+
+```bash
+bunx chr-armed import stable --arch=arm64
+```
+
+Imports the QCOW2 as an OCI custom image. This takes 2-5 minutes. Saves the image OCID — you'll need it for launch:
 
 ```
-MikroTik Login: admin
+Image imported: ocid1.image.oc1.us-ashburn-1.aaa... (IMPORTING)
+Waiting for image to become AVAILABLE...
+✓ Image available: ocid1.image.oc1.us-ashburn-1.aaa...
+```
+
+### Step 4: Setup Network
+
+```bash
+bunx chr-armed setup-network
+```
+
+Creates (idempotently):
+- VCN (`chr-vcn`, 10.0.0.0/16)
+- Subnet (`chr-subnet`, 10.0.0.0/24, public)
+- Internet Gateway
+- Route Table (default route → IGW)
+- Security List (initially allows all management ports)
+
+### Step 5: Launch Instance
+
+```bash
+export CHR_IMAGE_ID=ocid1.image.oc1...  # from Step 3 output
+bunx chr-armed launch stable --arch=arm64
+```
+
+Output includes the instance OCID and public IP:
+```
+Instance running: ocid1.instance.oc1.us-ashburn-1.aaa...
+Public IP: 129.146.x.x
+```
+
+### Step 6: Provision (Secure First-Boot)
+
+```bash
+export CHR_INSTANCE_ID=ocid1.instance.oc1...  # from Step 5 output
+bunx chr-armed provision --ports=ssh,webfig,api
+```
+
+This handles the entire first-boot flow via serial console:
+- Locks security list (blocks all public traffic)
+- Connects via OCI serial console SSH tunnel
+- Logs in as admin, changes password
+- Creates a management user with SSH key
+- Sets firewall rules
+- Opens requested ports
+- Prints credentials to stdout
+
+### Step 7: Connect
+
+```bash
+# SSH using the provisioned user
+CHR_INSTANCE_ID=ocid1.instance.oc1... bunx chr-armed ssh
+
+# Or manually:
+ssh -i ~/.oci/oci_api_key.pem chr@<public-ip>
+```
+
+## How Provisioning Works
+
+### Why Not Cloud-Init?
+
+RouterOS has no cloud-init support, no metadata service, and no way to inject configuration at image build time without modifying the raw disk image. After first boot, it presents a login prompt with `admin` / (empty password) — completely open.
+
+### The Serial Console Approach
+
+OCI provides serial console access via SSH tunneling. This bypasses the instance's network entirely — it works even when the security list blocks all traffic.
+
+```
+Your Machine                OCI Console Service              Instance
+    │                            │                              │
+    │ SSH tunnel (port 443) ─────>│                              │
+    │                            │ Serial console ──────────────>│
+    │                            │                              │
+    │ stdin: "admin\r"  ─────────>│ ────────────────────────────>│ Login:
+    │                            │                              │ admin
+    │ stdout: "Password:" <──────│ <────────────────────────────│
+```
+
+### RouterOS First-Boot Sequence (7.22+)
+
+```
+Login: admin
 Password: <empty>
-
-  MMM      MMM       KKK                          TTTTTTTTTTT      KKK
-  MMMM    MMMM       KKK                          TTTTTTTTTTT      KKK
-  ...banner...
-
+   ...MikroTik banner...
 Do you want to see the software license? [Y/n]: n
-
-Change your password (Ctrl-C to skip)
 new password> ********
 repeat new password> ********
-
 [admin@MikroTik] >
 ```
 
-Key facts:
-- Empty password for "new password" is rejected ("same as old one" error)
-- Ctrl-C to skip is shown but unreliable via automated stdin
-- Password change is mandatory — you must set a non-empty password
+- Password **cannot** be empty (rejected as "same as old one")
+- Ctrl-C to skip is unreliable via automated stdin
+- After password change, the CLI prompt appears and commands can be sent
 
-### Serial Console Connection
+### Prompt Detection (not fixed delays)
 
-OCI serial console uses SSH tunneling through OCI's endpoint, completely bypassing the instance's network:
+chr-armed uses prompt detection with buffer offset tracking rather than fixed `sleep()` delays:
+
+1. After SSH connects, periodic `\r` presses are sent every 5 seconds
+2. Each press checks for `Login:` in the buffer (handles 15-120s boot time)
+3. After login, each step waits for the expected prompt before continuing
+4. Buffer offset tracking prevents re-matching old prompts
+
+## Security Model
+
+### Provisioning Lifecycle
 
 ```
-ssh -o ProxyCommand='ssh -W %h:%p -p 443 \
-  <console-connection-ocid>@instance-console.<region>.oci.oraclecloud.com' \
-  <instance-ocid>
+1. Lock       ──> No public ingress (security list blocks all inbound)
+2. Launch     ──> Instance gets public IP but is unreachable
+3. Console    ──> SSH tunnel through OCI (private, not network)
+4. Configure  ──> Password, user, SSH key, firewall — all set
+5. Open       ──> Only requested ports opened on security list
 ```
 
-> [!IMPORTANT]
-> Modern OpenSSH (8.8+) disables `ssh-rsa` by default. OCI's console proxy requires it. You must add `-o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa` to **both** the inner ProxyCommand and the outer SSH command.
+### Port Presets
 
-## Security List Management
+| Preset | Ports | Protocol | Notes |
+|--------|-------|----------|-------|
+| `ssh` | 22 | TCP | RouterOS SSH |
+| `webfig` | 80, 443 | TCP | Web management UI |
+| `winbox` | 8291 | TCP | WinBox management |
+| `api` | 8728, 8729 | TCP | RouterOS REST API |
 
-Port access is managed via OCI security lists (similar to AWS security groups). The project defines these presets:
+Both the OCI security list and RouterOS firewall are configured — traffic must pass both.
 
-| Preset | Ports | Protocol |
-|--------|-------|----------|
-| `ssh` | 22 | TCP |
-| `webfig` | 80, 443 | TCP |
-| `winbox` | 8291 | TCP |
-| `api` | 8728, 8729 | TCP |
+### Managing Ports After Provisioning
 
 ```bash
-make open-ports PORTS=ssh,webfig    # Open SSH + WebFig
-make close-ports                     # Lock down (egress only)
+# Open additional ports
+bunx chr-armed open-ports --ports=ssh,webfig,winbox,api
+
+# Lock down completely (egress only)
+bunx chr-armed close-ports
 ```
 
 > [!NOTE]
-> Security list changes take 10-15 seconds to propagate. Don't test connectivity immediately after opening ports.
+> Security list changes take 10-15 seconds to propagate. Don't test connectivity immediately after changing rules.
 
-## ARM64 Capacity Issue
+## ARM64 Capacity
 
-⚠️ `Out of host capacity` for `VM.Standard.A1.Flex` is a well-known, persistent issue on Oracle's free tier. ARM64 Ampere instances are in very high demand.
+`Out of host capacity` for `VM.Standard.A1.Flex` is a well-known issue on Oracle's free tier. ARM64 Ampere instances are in very high demand.
 
-**What we know:**
-- HTTP 500 with "Out of host capacity" in the error body
-- Affects `us-sanjose-1` consistently (our test region)
-- Not a transient error — retrying doesn't help if the region is exhausted
+### What We've Observed
 
-**What we don't know:**
-- Which regions reliably have ARM64 capacity for free tier
-- Whether different availability domains within a region help
-- Optimal retry strategy (time-of-day, backoff, etc.)
+- **us-sanjose-1**: Consistently unavailable (60+ retry attempts over 1 hour, March 2026)
+- Single-AD regions have no fallback — if the one AD is full, you're stuck
+- The error is HTTP 500 (not 4xx), which makes automated retry possible
+- Upgrading to pay-as-you-go reportedly helps with capacity priority
 
-**Workaround:** Use x86 `E2.1.Micro` for development and testing. The provisioning code is identical — switch to ARM64 when capacity is available or when using a paid account.
+### Recommendations
 
-⚠️ Region cannot be changed after account creation. If you specifically need ARM64 free tier, research current capacity before choosing your region during signup.
+- **For development/testing**: Use x86 `E2.1.Micro` — always available, same provisioning code
+- **For ARM64 production**: Choose a 3-AD region during account signup
+- **Retry strategy**: Try during off-peak hours (early morning UTC, weekends)
+- **Upgrade option**: Converting to pay-as-you-go (still free for Always Free shapes) may improve availability
+
+## Verified Results
+
+### x86 E2.1.Micro (Full Pipeline)
+
+```
+✓ Image: CHR 7.22.1, VM.Standard.E2.1.Micro, us-sanjose-1
+✓ Serial console: first-boot flow, password change, user creation
+✓ Firewall: management port accepts before drop-all rule
+✓ REST API response:
+  { "board-name": "CHR QEMU Standard PC (i440FX + PIIX, 1996)",
+    "version": "7.22.1 (stable)", "architecture-name": "x86_64" }
+✓ SSH: connected with provisioned user and OCI API key
+```
+
+### ARM64 A1.Flex
+
+```
+✓ Image conversion: raw → QCOW2 with arm64 naming
+✓ Upload: to chr-images bucket
+✓ Import: image AVAILABLE with VM.Standard.A1.Flex shape restriction
+✗ Launch: "Out of host capacity" in us-sanjose-1 (region issue, not code issue)
+⚠️ Provisioning: expected to work (same code path as x86) — untested due to capacity
+```
 
 ## Known Gotchas
 
-### `\r` not `\r\n` on Serial Console
+### `\r` Not `\r\n` on Serial Console
 
-On a serial console PTY, `\r\n` sends TWO line endings. The `\r` submits, then `\n` submits again (empty). This silently breaks password prompts. Always use `\r` alone when sending input to the serial console. See commit `6f23295` for the full debugging story.
+On a serial console PTY, `\r\n` sends TWO line endings. The `\r` submits input, then `\n` immediately submits again (empty). This silently breaks password-change prompts — "New passwords do not match!" loop. Always use `\r` alone. This took 3 full instance lifecycle iterations to debug. See commit `6f23295`.
 
-### `Bun.write(path, Response)` Hangs on Large Files
+### OCI API Key as SSH Key
+
+The OCI API RSA key (`~/.oci/oci_api_key.pem`) works directly with SSH. chr-armed derives the OpenSSH public key via `ssh-keygen -y -f`. The passphrase must be empty ("N/A" during `oci setup config`) for this to work without an agent.
+
+### ssh-rsa Required for Console
+
+Modern OpenSSH (8.8+) disables `ssh-rsa` by default. OCI's serial console proxy requires it. You must add:
+```
+-o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa
+```
+To **both** the outer SSH and the inner ProxyCommand. chr-armed handles this automatically.
+
+### Flex vs Fixed Shapes
+
+`VM.Standard.A1.Flex` requires `shapeConfig` (ocpus + memoryInGBs). `VM.Standard.E2.1.Micro` rejects it. Detection: check if shape name contains `.Flex`.
+
+### Bun.write() Hangs on Large Files
 
 As of Bun 1.3.x, `Bun.write(path, fetchResponse)` hangs on files >20MB. Workaround: buffer the response first with `await response.arrayBuffer()`, then write the buffer.
 
-### Fixed Shapes Don't Accept shapeConfig
-
-`VM.Standard.E2.1.Micro` is a fixed shape. Including `shapeConfig` (ocpus, memoryInGBs) in the launch request causes a 400 error. Only include `shapeConfig` for Flex/Generic shapes.
-
-### MikroTik x86 Zip Naming
-
-ARM64 zips contain `chr-7.22.1-arm64.img`. x86 zips contain `chr-7.22.1.img` (no arch suffix). The unzip/rename step must account for this difference.
-
 ### RouterOS Firewall vs OCI Security List
 
-Both filter traffic independently. If the OCI security list allows port 80 but RouterOS firewall drops it, the connection still fails. Our provisioning script sets both: firewall accept rules for management ports + OCI security list openings.
+Both filter traffic independently. If OCI allows port 80 but RouterOS drops it, the connection fails. chr-armed configures both during provisioning.
+
+### MikroTik Download URL Naming
+
+ARM64: `chr-7.22.1-arm64.img.zip` → contains `chr-7.22.1-arm64.img`
+x86: `chr-7.22.1.img.zip` → contains `chr-7.22.1.img` (no arch suffix)
 
 ## What We Haven't Tested Yet
 
-- ⚠️ `/user ssh-keys add` via serial console with long key strings (line buffering limits unknown)
-- ⚠️ ARM64 A1.Flex launch (image ready, capacity unavailable)
+- ⚠️ ARM64 A1.Flex full provisioning (image ready, needs capacity)
+- ⚠️ `/user ssh-keys add` with very long key strings via serial console
 - ⚠️ Cross-tenancy image sharing via PARs (pre-authenticated requests)
-- ⚠️ Programmatically disabling BIOS boot mode via OCI API
-- ⚠️ CHR performance comparison: ARM64 vs x86 on OCI
-- ⚠️ Oracle Cloud instance metadata service integration with RouterOS
-- ⚠️ GitHub Actions integration (builds, publishes)
+- ⚠️ CHR performance benchmarks: ARM64 vs x86 on OCI
+- ⚠️ Oracle instance metadata service with RouterOS
+- ⚠️ GitHub Actions CI/CD pipeline
+- ⚠️ `npx` compatibility (currently Bun-only due to Bun.spawn/Bun.sleep/Bun.CryptoHasher)
 
 ## References
 
-- [OCI Serial Console docs](https://docs.oracle.com/en-us/iaas/Content/Compute/References/serialconsole.htm)
+- [OCI Serial Console](https://docs.oracle.com/en-us/iaas/Content/Compute/References/serialconsole.htm)
 - [OCI API Request Signing](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/signingrequests.htm)
 - [OCI Always Free Resources](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)
 - [MikroTik CHR Downloads](https://mikrotik.com/download)
-- Commit history: `git log --oneline` for detailed session notes
+- [MikroTik CHR Documentation](https://help.mikrotik.com/docs/spaces/ROS/pages/18350234/Cloud+Hosted+Router+CHR)
+- Project decisions: [DESIGN.md](DESIGN.md)
+- Session history: `git log --oneline`

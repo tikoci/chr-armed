@@ -1,15 +1,24 @@
+#!/usr/bin/env bun
 /**
- * CLI entry point — dispatches make targets to TypeScript functions.
+ * chr-armed CLI — Deploy MikroTik RouterOS CHR on Oracle Cloud.
  *
  * Usage:
- *   bun run src/cli.ts version <channel>
- *   bun run src/cli.ts convert <channel> --output <dir> --cache <dir>
- *   bun run src/cli.ts upload <channel> --output <dir>
- *   bun run src/cli.ts import <channel> --output <dir>
- *   bun run src/cli.ts launch <channel>
+ *   chr-armed <command> [channel] [options]
+ *   bunx chr-armed <command> [channel] [options]
+ *
+ * Quick start:
+ *   chr-armed convert stable --arch=arm64
+ *   chr-armed upload stable --arch=arm64
+ *   chr-armed import stable --arch=arm64
+ *   chr-armed setup-network
+ *   chr-armed launch stable --arch=arm64
+ *   chr-armed provision --ports=ssh,webfig,api
+ *   chr-armed ssh
+ *
+ * Run 'chr-armed help' for full command reference.
+ * Run 'chr-armed docs' to view the OCI setup guide.
  */
 
-import { parseArgs } from "node:util";
 import { convertImage } from "./convert.ts";
 import {
 	type Arch,
@@ -20,6 +29,8 @@ import {
 } from "./versions.ts";
 
 const commands = [
+	"help",
+	"docs",
 	"version",
 	"convert",
 	"upload",
@@ -36,8 +47,57 @@ const commands = [
 type Command = (typeof commands)[number];
 
 function usage(): never {
-	console.error("Usage: bun run src/cli.ts <command> [channel] [options]");
-	console.error(`Commands: ${commands.join(", ")}`);
+	console.log(`chr-armed — Deploy MikroTik RouterOS CHR on Oracle Cloud
+
+Usage: chr-armed <command> [channel] [options]
+
+Commands:
+  help                Show this help message
+  docs                Show the OCI setup guide (OCI.md)
+
+  Image Pipeline:
+    version <channel>       Show latest CHR version (stable, long-term, testing, development)
+    convert <channel>       Download and convert CHR image to QCOW2
+    upload <channel>        Upload QCOW2 to OCI Object Storage
+    import <channel>        Import image into OCI Compute
+
+  Infrastructure:
+    setup-network           Create VCN, subnet, security list, internet gateway
+    teardown-network        Delete chr-armed network resources
+    launch <channel>        Launch a CHR instance
+    provision               Configure RouterOS via serial console (first-boot)
+    open-ports              Open firewall ports on security list
+    close-ports             Lock down security list (egress only)
+
+  Instance:
+    terminate [ocid]        Terminate a running instance
+    ssh [ocid]              SSH into a running instance
+
+Options:
+  --arch=arm64|x86          Architecture (default: arm64)
+  --ports=ssh,webfig,api    Port presets to open (provision/open-ports)
+  --user=<name>             Username to create (provision) or connect as (ssh)
+  --cleanup-on-failure      Terminate instance if provisioning fails
+  --key=<path>              SSH private key path (ssh command)
+  --output <dir>            Output directory (convert/upload, default: Machines)
+  --cache <dir>             Cache directory (convert, default: .cache)
+
+Environment:
+  CHR_IMAGE_ID              OCI image OCID (required for launch)
+  CHR_INSTANCE_ID           OCI instance OCID (required for provision, optional for ssh/terminate)
+
+Prerequisites:
+  - Bun runtime (https://bun.sh)
+  - qemu-img (brew install qemu / apt install qemu-utils)
+  - OCI account with ~/.oci/config (run: oci setup config)
+
+Full setup guide: chr-armed docs (or see OCI.md)`);
+	process.exit(0);
+}
+
+function usageError(): never {
+	console.error("Usage: chr-armed <command> [channel] [options]");
+	console.error("Run 'chr-armed help' for full command reference.");
 	process.exit(1);
 }
 
@@ -57,10 +117,12 @@ async function main() {
 	const positional = args.filter((a) => !a.startsWith("--"));
 	const command = positional[0] as Command;
 
-	if (!command || !commands.includes(command)) usage();
+	if (!command || !commands.includes(command)) usageError();
 
 	// Commands that don't require a channel argument
 	const noChannelCommands: Command[] = [
+		"help",
+		"docs",
 		"setup-network",
 		"teardown-network",
 		"provision",
@@ -78,6 +140,41 @@ async function main() {
 	const arch: Arch = archArg?.replace("--arch=", "") === "x86" ? "x86" : "arm64";
 
 	switch (command) {
+		case "help":
+			usage();
+			break;
+
+		case "docs": {
+			// Show OCI.md in a pager-friendly way
+			const { existsSync, readFileSync } = await import("node:fs");
+			const { join, dirname } = await import("node:path");
+
+			// Find OCI.md relative to this script (works installed or local)
+			const candidates = [join(dirname(import.meta.dir), "OCI.md"), join(process.cwd(), "OCI.md")];
+			const docPath = candidates.find((p) => existsSync(p));
+
+			if (docPath) {
+				const content = readFileSync(docPath, "utf-8");
+				// Use less if available, otherwise just print
+				if (process.stdout.isTTY) {
+					const less = Bun.spawn(["less", "-R"], {
+						stdin: "pipe",
+						stdout: "inherit",
+						stderr: "inherit",
+					});
+					less.stdin.write(content);
+					less.stdin.end();
+					await less.exited;
+				} else {
+					console.log(content);
+				}
+			} else {
+				console.log("OCI.md not found locally.");
+				console.log("View online: https://github.com/tikoci/chr-armed/blob/main/OCI.md");
+			}
+			break;
+		}
+
 		case "version": {
 			if (positional[1] === "all") {
 				const versions = await resolveAllVersions();
