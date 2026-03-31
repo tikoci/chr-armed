@@ -76,15 +76,6 @@ export async function ensureVmimportRole(
 	try {
 		await iam.send(new GetRoleCommand({ RoleName: VMIMPORT_ROLE_NAME }));
 		console.log(`✓ vmimport IAM role exists`);
-		// Update the policy in case the bucket changed
-		await iam.send(
-			new PutRolePolicyCommand({
-				RoleName: VMIMPORT_ROLE_NAME,
-				PolicyName: "vmimport",
-				PolicyDocument: vmimportRolePolicy(bucketName),
-			}),
-		);
-		console.log("  Updated role policy for bucket:", bucketName);
 		return;
 	} catch (err: unknown) {
 		const errName = (err as { name?: string }).name;
