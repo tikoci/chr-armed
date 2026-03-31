@@ -9,7 +9,7 @@
  * API Reference: https://docs.oracle.com/en-us/iaas/api/#/en/iaas/latest/InstanceConsoleConnection/
  */
 
-import { type OciCredentials, ociRequest } from "./auth.ts";
+import { type OciCredentials, deriveOciPublicKey, getOciKeyPath, ociRequest } from "./auth.ts";
 
 const SERVICE = "iaas";
 
@@ -329,7 +329,10 @@ function parseConnectionString(connectionString: string, keyPath: string): strin
 	];
 }
 
-/** Find the default SSH private key. */
+/**
+ * Find an SSH private key for console connections.
+ * Priority: ~/.ssh/id_* → OCI API key (~/.oci/oci_api_key.pem)
+ */
 function findDefaultSshKey(): string | null {
 	const { existsSync } = require("node:fs");
 	const { join } = require("node:path");
@@ -339,10 +342,14 @@ function findDefaultSshKey(): string | null {
 		const path = join(home, ".ssh", name);
 		if (existsSync(path)) return path;
 	}
-	return null;
+	// Fall back to OCI API key (RSA PEM, usable by SSH directly)
+	return getOciKeyPath();
 }
 
-/** Find the default SSH public key. */
+/**
+ * Find an SSH public key for console connection auth + RouterOS import.
+ * Priority: ~/.ssh/id_*.pub → derived from OCI API key via ssh-keygen
+ */
 export function findDefaultSshPublicKey(): string | null {
 	const { existsSync, readFileSync } = require("node:fs");
 	const { join } = require("node:path");
@@ -352,5 +359,6 @@ export function findDefaultSshPublicKey(): string | null {
 		const path = join(home, ".ssh", name);
 		if (existsSync(path)) return readFileSync(path, "utf-8").trim();
 	}
-	return null;
+	// Fall back: derive public key from OCI API private key
+	return deriveOciPublicKey();
 }

@@ -106,6 +106,44 @@ export function loadCredentials(): OciCredentials {
 	);
 }
 
+/**
+ * Get the path to the OCI API private key.
+ * Checks OCI_PRIVATE_KEY_PATH env var, then ~/.oci/config key_file.
+ */
+export function getOciKeyPath(): string | null {
+	const envPath = process.env.OCI_PRIVATE_KEY_PATH;
+	if (envPath) return resolvePath(envPath);
+
+	const config = parseOciConfig();
+	if (config?.key_file) return resolvePath(config.key_file);
+
+	// Fallback: check default location
+	const defaultPath = join(process.env.HOME || "", ".oci", "oci_api_key.pem");
+	if (existsSync(defaultPath)) return defaultPath;
+
+	return null;
+}
+
+/**
+ * Derive an OpenSSH public key from the OCI API RSA private key.
+ * Uses `ssh-keygen -y -f <key>` which works on any RSA PEM key.
+ * Returns the key string (e.g., "ssh-rsa AAAA...") or null on failure.
+ */
+export function deriveOciPublicKey(privateKeyPath?: string): string | null {
+	const keyPath = privateKeyPath || getOciKeyPath();
+	if (!keyPath || !existsSync(keyPath)) return null;
+
+	try {
+		const result = Bun.spawnSync(["ssh-keygen", "-y", "-f", keyPath]);
+		if (result.exitCode === 0) {
+			return result.stdout.toString().trim();
+		}
+	} catch {
+		// ssh-keygen not available or key format incompatible
+	}
+	return null;
+}
+
 function loadFromEnv(): OciCredentials {
 	const required = (key: string): string => {
 		const val = process.env[key];

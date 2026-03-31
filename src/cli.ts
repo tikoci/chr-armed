@@ -31,6 +31,7 @@ const commands = [
 	"open-ports",
 	"close-ports",
 	"terminate",
+	"ssh",
 ] as const;
 type Command = (typeof commands)[number];
 
@@ -66,6 +67,7 @@ async function main() {
 		"open-ports",
 		"close-ports",
 		"terminate",
+		"ssh",
 	];
 	const channel = noChannelCommands.includes(command)
 		? ("stable" as Channel)
@@ -346,6 +348,61 @@ async function main() {
 			await terminateInstance(creds, instanceId);
 			console.log("Instance termination initiated");
 			break;
+		}
+
+		case "ssh": {
+			const { loadCredentials, getOciKeyPath } = await import("./oracle/auth.ts");
+			const { getInstancePublicIp } = await import("./oracle/instance.ts");
+			const { findDefaultSshPublicKey } = await import("./oracle/console.ts");
+
+			const creds = loadCredentials();
+			const instanceId = process.env.CHR_INSTANCE_ID || positional[1];
+			if (!instanceId) {
+				throw new Error("Set CHR_INSTANCE_ID env var or pass instance OCID as argument");
+			}
+
+			const publicIp = await getInstancePublicIp(creds, instanceId);
+			if (!publicIp) throw new Error("Instance has no public IP");
+
+			const userArg = flags.find((a) => a.startsWith("--user="));
+			const user = userArg ? userArg.replace("--user=", "") : "chr";
+
+			// Find SSH key: prefer ~/.ssh keys, fall back to OCI API key
+			const keyPathArg = flags.find((a) => a.startsWith("--key="));
+			let keyPath = keyPathArg?.replace("--key=", "");
+			if (!keyPath) {
+				// Check ~/.ssh first, then OCI key
+				const { existsSync } = await import("node:fs");
+				const { join } = await import("node:path");
+				const home = process.env.HOME || "";
+				for (const name of ["id_ed25519", "id_rsa", "id_ecdsa"]) {
+					const p = join(home, ".ssh", name);
+					if (existsSync(p)) {
+						keyPath = p;
+						break;
+					}
+				}
+				if (!keyPath) keyPath = getOciKeyPath() || undefined;
+			}
+
+			const sshArgs = [
+				"ssh",
+				...(keyPath ? ["-i", keyPath] : []),
+				"-o",
+				"StrictHostKeyChecking=no",
+				"-o",
+				"UserKnownHostsFile=/dev/null",
+				`${user}@${publicIp}`,
+			];
+
+			console.log(`Connecting: ${sshArgs.join(" ")}`);
+			const proc = Bun.spawn(sshArgs, {
+				stdin: "inherit",
+				stdout: "inherit",
+				stderr: "inherit",
+			});
+			const exitCode = await proc.exited;
+			process.exit(exitCode);
 		}
 	}
 }
