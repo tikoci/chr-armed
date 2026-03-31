@@ -64,7 +64,7 @@ brew install awscli      # macOS
 
 **AWS account** with IAM setup done by root — see [AWS.md](AWS.md#root-setup-one-time-5-minutes):
 1. Create `vmimport` service role (required by AWS image import)
-2. Create IAM user with: `AmazonEC2FullAccess` + `AmazonS3FullAccess` + `AmazonEC2InstanceConnectFullAccess`
+2. Create IAM user with: `AmazonEC2FullAccess` + `AmazonS3FullAccess` + custom inline policy for `ec2-instance-connect` (serial console)
 
 ### 2. Configure Credentials
 

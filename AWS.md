@@ -84,21 +84,45 @@ aws iam put-role-policy --role-name vmimport --policy-name vmimport --policy-doc
 Go to **IAM** → **Users** → **Create user**:
 
 1. **Name**: e.g., `chr-armed` or your username
-2. **Attach policies directly** — add these three AWS managed policies:
+2. **Create a group** (e.g., `VirtualMachineManagement`) and add the user to it
+3. **Attach managed policies** to the group:
 
 | Policy | Purpose |
 |--------|---------|
-| `AmazonEC2FullAccess` | Instances, images, security groups, serial console |
+| `AmazonEC2FullAccess` | Instances, images, security groups |
 | `AmazonS3FullAccess` | Image upload to S3 |
-| `AmazonEC2InstanceConnectFullAccess` | Serial console SSH key push |
 
-3. Create an **access key** (select "Command Line Interface") and save the CSV
+4. **Add an inline policy** to the group for serial console access:
 
-That's it. No IAM permissions on the user — the vmimport role is a separate service role that AWS uses internally.
+Go to **IAM** → **User groups** → your group → **Permissions** → **Add permissions** → **Create inline policy** → JSON:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": [
+      "ec2-instance-connect:SendSSHPublicKey",
+      "ec2-instance-connect:SendSerialConsoleSSHPublicKey"
+    ],
+    "Resource": "arn:aws:ec2:*:*:instance/*"
+  }]
+}
+```
+
+Name it `EC2SerialConsoleAccess`.
+
+5. Create an **access key** for the user (select "Command Line Interface") and save the CSV
 
 > [!IMPORTANT]
-> `AmazonEC2InstanceConnectFullAccess` is easy to miss — without it, the serial console
-> provisioning will fail with `AccessDenied` on `SendSerialConsoleSSHPublicKey`.
+> The `ec2-instance-connect` service is a **separate IAM namespace** from `ec2`.
+> `AmazonEC2FullAccess` does **not** cover serial console access.
+> The inline policy above is required — without it, provisioning fails with
+> `AccessDenied` on `SendSerialConsoleSSHPublicKey`.
+>
+> There is no AWS managed policy that covers `SendSerialConsoleSSHPublicKey`.
+> The managed `EC2InstanceConnect` policy only covers `SendSSHPublicKey`
+> (regular SSH, not serial console).
 
 #### Step 3: Verify (as the IAM user)
 
@@ -384,7 +408,7 @@ The t3.micro free tier (x86) is excellent for testing but limited to 12 months.
 
 ## What We Haven't Tested Yet
 
-- **Serial console provisioning on AWS** — The `SendSerialConsoleSSHPublicKey` API call works but the full first-boot flow hasn't been run end-to-end yet. Requires `AmazonEC2InstanceConnectFullAccess` policy on the IAM user.
+- **Serial console provisioning on AWS** — The `SendSerialConsoleSSHPublicKey` API call is coded but not tested end-to-end yet. Requires a custom inline IAM policy (see [Root Setup](#root-setup-one-time-5-minutes)).
 - **ENA compatibility** — RouterOS CHR networking on Nitro/ENA (instance booted but network not yet tested post-provision)
 - **Large image sizes** — S3 multipart upload for images > 5 GB
 - **Multiple instances** — Security group sharing across instances

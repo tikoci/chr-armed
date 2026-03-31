@@ -123,10 +123,20 @@ export async function enableSerialConsole(ec2: EC2Client): Promise<void> {
 	const status = await ec2.send(new GetSerialConsoleAccessStatusCommand({}));
 	if (status.SerialConsoleAccessEnabled) {
 		console.log("✓ EC2 serial console access already enabled");
-		return;
+	} else {
+		console.log("Enabling EC2 serial console access...");
+		await ec2.send(new EnableSerialConsoleAccessCommand({}));
+		console.log("✓ EC2 serial console access enabled");
 	}
 
-	console.log("Enabling EC2 serial console access...");
-	await ec2.send(new EnableSerialConsoleAccessCommand({}));
-	console.log("✓ EC2 serial console access enabled");
+	// Warn about ec2-instance-connect IAM permission (separate from ec2:*)
+	console.log(
+		"\nℹ Serial console provisioning requires ec2-instance-connect:SendSerialConsoleSSHPublicKey.\n" +
+		"  This is NOT covered by AmazonEC2FullAccess (different IAM namespace).\n" +
+		"  If provisioning fails with AccessDenied, add this inline policy to your IAM user/group:\n" +
+		'  { "Action": ["ec2-instance-connect:SendSSHPublicKey",\n' +
+		'               "ec2-instance-connect:SendSerialConsoleSSHPublicKey"],\n' +
+		'    "Effect": "Allow", "Resource": "arn:aws:ec2:*:*:instance/*" }\n' +
+		"  See AWS.md → Root Setup for details.",
+	);
 }
