@@ -1,12 +1,12 @@
 #!/usr/bin/env bun
 /**
- * chr-armed CLI — Deploy MikroTik RouterOS CHR on Oracle Cloud.
+ * chr-armed CLI — Deploy MikroTik RouterOS CHR on Oracle Cloud and AWS.
  *
  * Usage:
  *   chr-armed <command> [channel] [options]
  *   bunx chr-armed <command> [channel] [options]
  *
- * Quick start:
+ * Quick start (OCI):
  *   chr-armed convert stable --arch=arm64
  *   chr-armed upload stable --arch=arm64
  *   chr-armed import stable --arch=arm64
@@ -15,8 +15,17 @@
  *   chr-armed provision --ports=ssh,webfig,api
  *   chr-armed ssh
  *
+ * Quick start (AWS):
+ *   chr-armed convert stable --arch=arm64 --provider=aws
+ *   chr-armed upload stable --arch=arm64 --provider=aws
+ *   chr-armed import stable --arch=arm64 --provider=aws
+ *   chr-armed setup-network --provider=aws
+ *   chr-armed launch stable --arch=arm64 --provider=aws
+ *   chr-armed provision --ports=ssh,webfig,api --provider=aws
+ *   chr-armed ssh --provider=aws
+ *
  * Run 'chr-armed help' for full command reference.
- * Run 'chr-armed docs' to view the OCI setup guide.
+ * Run 'chr-armed docs' to view setup guides.
  */
 
 import { convertImage } from "./convert.ts";
@@ -28,6 +37,8 @@ import {
 	resolveVersion,
 } from "./versions.ts";
 
+type Provider = "oci" | "aws";
+
 const commands = [
 	"help",
 	"docs",
@@ -36,6 +47,7 @@ const commands = [
 	"upload",
 	"import",
 	"setup-network",
+	"setup-aws",
 	"teardown-network",
 	"launch",
 	"provision",
@@ -47,33 +59,35 @@ const commands = [
 type Command = (typeof commands)[number];
 
 function usage(): never {
-	console.log(`chr-armed — Deploy MikroTik RouterOS CHR on Oracle Cloud
+	console.log(`chr-armed — Deploy MikroTik RouterOS CHR on Oracle Cloud and AWS
 
 Usage: chr-armed <command> [channel] [options]
 
 Commands:
   help                Show this help message
-  docs                Show the OCI setup guide (OCI.md)
+  docs [oci|aws]      Show setup guide (OCI.md or AWS.md)
 
   Image Pipeline:
     version <channel>       Show latest CHR version (stable, long-term, testing, development)
-    convert <channel>       Download and convert CHR image to QCOW2
-    upload <channel>        Upload QCOW2 to OCI Object Storage
-    import <channel>        Import image into OCI Compute
+    convert <channel>       Download and convert CHR image
+    upload <channel>        Upload image to cloud storage (S3 or Object Storage)
+    import <channel>        Import image into cloud compute (AMI or Custom Image)
 
   Infrastructure:
-    setup-network           Create VCN, subnet, security list, internet gateway
+    setup-network           Create network resources (security group or VCN)
+    setup-aws               One-time AWS setup (vmimport role + serial console)
     teardown-network        Delete chr-armed network resources
     launch <channel>        Launch a CHR instance
     provision               Configure RouterOS via serial console (first-boot)
-    open-ports              Open firewall ports on security list
-    close-ports             Lock down security list (egress only)
+    open-ports              Open firewall ports
+    close-ports             Lock down firewall (egress only)
 
   Instance:
-    terminate [ocid]        Terminate a running instance
-    ssh [ocid]              SSH into a running instance
+    terminate [id]          Terminate a running instance
+    ssh [id]                SSH into a running instance
 
 Options:
+  --provider=oci|aws        Cloud provider (default: oci)
   --arch=arm64|x86          Architecture (default: arm64)
   --ports=ssh,webfig,api    Port presets to open (provision/open-ports)
   --user=<name>             Username to create (provision) or connect as (ssh)
@@ -81,17 +95,21 @@ Options:
   --key=<path>              SSH private key path (ssh command)
   --output <dir>            Output directory (convert/upload, default: Machines)
   --cache <dir>             Cache directory (convert, default: .cache)
+  --region=<region>         Override cloud region
 
-Environment:
+Environment (OCI):
   CHR_IMAGE_ID              OCI image OCID (required for launch)
   CHR_INSTANCE_ID           OCI instance OCID (required for provision, optional for ssh/terminate)
 
-Prerequisites:
-  - Bun runtime (https://bun.sh)
-  - qemu-img (brew install qemu / apt install qemu-utils)
-  - OCI account with ~/.oci/config (run: oci setup config)
+Environment (AWS):
+  CHR_AMI_ID                AWS AMI ID (required for launch)
+  CHR_INSTANCE_ID           AWS instance ID (required for provision, optional for ssh/terminate)
 
-Full setup guide: chr-armed docs (or see OCI.md)`);
+Prerequisites:
+  OCI: Bun + qemu-img + ~/.oci/config (run: oci setup config)
+  AWS: Bun + ~/.aws/credentials (run: aws configure)
+
+Full setup guide: chr-armed docs oci  (or see OCI.md / AWS.md)`);
 	process.exit(0);
 }
 
@@ -119,11 +137,16 @@ async function main() {
 
 	if (!command || !commands.includes(command)) usageError();
 
+	// Parse --provider flag (default: oci)
+	const providerArg = flags.find((a) => a.startsWith("--provider="));
+	const provider: Provider = providerArg?.replace("--provider=", "") === "aws" ? "aws" : "oci";
+
 	// Commands that don't require a channel argument
 	const noChannelCommands: Command[] = [
 		"help",
 		"docs",
 		"setup-network",
+		"setup-aws",
 		"teardown-network",
 		"provision",
 		"open-ports",
@@ -139,23 +162,28 @@ async function main() {
 	const archArg = flags.find((a) => a.startsWith("--arch="));
 	const arch: Arch = archArg?.replace("--arch=", "") === "x86" ? "x86" : "arm64";
 
+	// Parse --region flag (override cloud region)
+	const regionArg = flags.find((a) => a.startsWith("--region="));
+	const regionOverride = regionArg?.replace("--region=", "");
+
 	switch (command) {
 		case "help":
 			usage();
 			break;
 
 		case "docs": {
-			// Show OCI.md in a pager-friendly way
 			const { existsSync, readFileSync } = await import("node:fs");
 			const { join, dirname } = await import("node:path");
 
-			// Find OCI.md relative to this script (works installed or local)
-			const candidates = [join(dirname(import.meta.dir), "OCI.md"), join(process.cwd(), "OCI.md")];
+			// Determine which doc to show: positional arg or provider flag
+			const docArg = positional[1] || provider;
+			const docFile = docArg === "aws" ? "AWS.md" : "OCI.md";
+
+			const candidates = [join(dirname(import.meta.dir), docFile), join(process.cwd(), docFile)];
 			const docPath = candidates.find((p) => existsSync(p));
 
 			if (docPath) {
 				const content = readFileSync(docPath, "utf-8");
-				// Use less if available, otherwise just print
 				if (process.stdout.isTTY) {
 					const less = Bun.spawn(["less", "-R"], {
 						stdin: "pipe",
@@ -169,8 +197,8 @@ async function main() {
 					console.log(content);
 				}
 			} else {
-				console.log("OCI.md not found locally.");
-				console.log("View online: https://github.com/tikoci/chr-armed/blob/main/OCI.md");
+				console.log(`${docFile} not found locally.`);
+				console.log(`View online: https://github.com/tikoci/chr-armed/blob/main/${docFile}`);
 			}
 			break;
 		}
@@ -195,11 +223,13 @@ async function main() {
 			const outputDir = outputIdx >= 0 ? args[outputIdx + 1] : "Machines";
 			const cacheDir = cacheIdx >= 0 ? args[cacheIdx + 1] : ".cache";
 
+			const format = provider === "aws" ? "raw" : "qcow2";
 			const result = await convertImage({
 				version,
 				outputDir,
 				cacheDir,
 				arch,
+				format,
 			});
 			console.log(`Done: ${result.qcow2Path}`);
 			break;
@@ -207,184 +237,296 @@ async function main() {
 
 		case "upload": {
 			const version = await resolveVersion(channel);
-			const { loadCredentials } = await import("./oracle/auth.ts");
-			const { getNamespace, ensureBucket, uploadObject } = await import("./oracle/bucket.ts");
-
-			const creds = loadCredentials();
-			const namespace = await getNamespace(creds);
-			const bucketName = process.env.OCI_BUCKET_NAME || "chr-images";
-
-			await ensureBucket(creds, namespace, bucketName);
-
 			const outputIdx = args.indexOf("--output");
 			const outputDir = outputIdx >= 0 ? args[outputIdx + 1] : "Machines";
-			const qcow2File = `${outputDir}/${chrImageName(version, arch)}.qcow2`;
 
-			await uploadObject(creds, namespace, bucketName, qcow2File);
+			if (provider === "aws") {
+				const { resolveRegion, createS3Client } = await import("./aws/auth.ts");
+				const { bucketName, ensureBucket, uploadObject } = await import("./aws/s3.ts");
+
+				const region = regionOverride || resolveRegion();
+				const s3 = createS3Client(region);
+
+				const bucket = bucketName(region);
+				await ensureBucket(s3, bucket, region);
+				const rawFile = `${outputDir}/${chrImageName(version, arch)}.img`;
+				const key = await uploadObject(s3, bucket, rawFile);
+				console.log(`Uploaded: s3://${bucket}/${key}`);
+			} else {
+				const { loadCredentials } = await import("./oracle/auth.ts");
+				const { getNamespace, ensureBucket, uploadObject } = await import("./oracle/bucket.ts");
+
+				const creds = loadCredentials();
+				const namespace = await getNamespace(creds);
+				const bucketName = process.env.OCI_BUCKET_NAME || "chr-images";
+
+				await ensureBucket(creds, namespace, bucketName);
+
+				const qcow2File = `${outputDir}/${chrImageName(version, arch)}.qcow2`;
+				await uploadObject(creds, namespace, bucketName, qcow2File);
+			}
 			break;
 		}
 
 		case "import": {
 			const version = await resolveVersion(channel);
-			const { loadCredentials } = await import("./oracle/auth.ts");
-			const { getNamespace } = await import("./oracle/bucket.ts");
-			const { importImage, waitForImage, setImageShapeCompatibility, removeNonArmShapes } =
-				await import("./oracle/image.ts");
 
-			const creds = loadCredentials();
-			const namespace = await getNamespace(creds);
-			const bucketName = process.env.OCI_BUCKET_NAME || "chr-images";
-			const objectName = `${chrImageName(version, arch)}.qcow2`;
+			if (provider === "aws") {
+				const { resolveRegion, createEC2Client, createS3Client } = await import("./aws/auth.ts");
+				const { bucketName } = await import("./aws/s3.ts");
+				const { importSnapshot, waitForImportSnapshot, registerImage } = await import("./aws/image.ts");
 
-			const imageId = await importImage(creds, {
-				namespace,
-				bucketName,
-				objectName,
-				displayName: `CHR-${version}-${arch}`,
-			});
+				const region = regionOverride || resolveRegion();
+				const ec2 = createEC2Client(region);
+				const bucket = bucketName(region);
+				const objectKey = `chr-${version}-${arch}.img`;
+				const awsArch = arch === "arm64" ? "arm64" : "x86_64" as const;
 
-			await waitForImage(creds, imageId);
+				console.log("Importing snapshot from S3...");
+				const taskId = await importSnapshot(ec2, {
+					bucket,
+					objectKey,
+					description: `CHR ${version} ${arch}`,
+					arch: awsArch,
+				});
+				const snapshotId = await waitForImportSnapshot(ec2, taskId);
 
-			if (arch === "arm64") {
-				await setImageShapeCompatibility(creds, imageId);
-				await removeNonArmShapes(creds, imageId);
+				console.log("Registering AMI...");
+				const amiId = await registerImage(ec2, snapshotId, {
+					name: `CHR-${version}-${arch}`,
+					description: `MikroTik CHR ${version} ${arch}`,
+					arch: awsArch,
+				});
+
+				console.log(`AMI ready: ${amiId}`);
+				console.log(`Export: CHR_AMI_ID=${amiId}`);
 			} else {
-				await setImageShapeCompatibility(creds, imageId, "VM.Standard.E2.1.Micro");
-			}
+				const { loadCredentials } = await import("./oracle/auth.ts");
+				const { getNamespace } = await import("./oracle/bucket.ts");
+				const { importImage, waitForImage, setImageShapeCompatibility, removeNonArmShapes } =
+					await import("./oracle/image.ts");
 
-			console.log(`Image ready: ${imageId}`);
+				const creds = loadCredentials();
+				const namespace = await getNamespace(creds);
+				const bucketName = process.env.OCI_BUCKET_NAME || "chr-images";
+				const objectName = `${chrImageName(version, arch)}.qcow2`;
+
+				const imageId = await importImage(creds, {
+					namespace,
+					bucketName,
+					objectName,
+					displayName: `CHR-${version}-${arch}`,
+				});
+
+				await waitForImage(creds, imageId);
+
+				if (arch === "arm64") {
+					await setImageShapeCompatibility(creds, imageId);
+					await removeNonArmShapes(creds, imageId);
+				} else {
+					await setImageShapeCompatibility(creds, imageId, "VM.Standard.E2.1.Micro");
+				}
+
+				console.log(`Image ready: ${imageId}`);
+			}
+			break;
+		}
+
+		case "setup-aws": {
+			const { resolveRegion, createEC2Client, createIAMClient } = await import("./aws/auth.ts");
+			const { bucketName } = await import("./aws/s3.ts");
+			const { ensureVmimportRole, enableSerialConsole } = await import("./aws/setup.ts");
+
+			const region = regionOverride || resolveRegion();
+			const ec2 = createEC2Client(region);
+			const iam = createIAMClient();
+			const bucket = bucketName(region);
+
+			console.log("Setting up AWS for CHR image import...");
+			await ensureVmimportRole(iam, bucket);
+			await enableSerialConsole(ec2);
+			console.log("AWS setup complete.");
 			break;
 		}
 
 		case "setup-network": {
-			const { loadCredentials } = await import("./oracle/auth.ts");
-			const { setupNetwork } = await import("./oracle/network.ts");
+			if (provider === "aws") {
+				const { resolveRegion, createEC2Client } = await import("./aws/auth.ts");
+				const { getDefaultVpcId, ensureSecurityGroup } = await import("./aws/network.ts");
 
-			const creds = loadCredentials();
-			const stack = await setupNetwork(creds);
+				const region = regionOverride || resolveRegion();
+				const ec2 = createEC2Client(region);
 
-			console.log("\nNetwork stack ready:");
-			console.log(`  VCN:    ${stack.vcnId}`);
-			console.log(`  Subnet: ${stack.subnetId}`);
+				const vpcId = await getDefaultVpcId(ec2);
+				const sgId = await ensureSecurityGroup(ec2, vpcId);
+
+				console.log("\nNetwork ready:");
+				console.log(`  VPC:             ${vpcId} (default)`);
+				console.log(`  Security Group:  ${sgId}`);
+			} else {
+				const { loadCredentials } = await import("./oracle/auth.ts");
+				const { setupNetwork } = await import("./oracle/network.ts");
+
+				const creds = loadCredentials();
+				const stack = await setupNetwork(creds);
+
+				console.log("\nNetwork stack ready:");
+				console.log(`  VCN:    ${stack.vcnId}`);
+				console.log(`  Subnet: ${stack.subnetId}`);
+			}
 			break;
 		}
 
 		case "teardown-network": {
-			const { loadCredentials } = await import("./oracle/auth.ts");
-			const { listVcns } = await import("./oracle/network.ts");
-			const { listSubnets } = await import("./oracle/instance.ts");
+			if (provider === "aws") {
+				const { resolveRegion, createEC2Client } = await import("./aws/auth.ts");
+				const { getDefaultVpcId, ensureSecurityGroup, deleteSecurityGroup } = await import("./aws/network.ts");
 
-			const creds = loadCredentials();
-			const vcns = await listVcns(creds);
-			const chrVcn = vcns.find(
-				(v) => v.displayName === "chr-vcn" && v.lifecycleState === "AVAILABLE",
-			);
+				const region = regionOverride || resolveRegion();
+				const ec2 = createEC2Client(region);
 
-			if (!chrVcn) {
-				console.log("No chr-vcn found to tear down");
-				break;
+				// Find existing SG before deleting
+				const vpcId = await getDefaultVpcId(ec2);
+				const sgId = await ensureSecurityGroup(ec2, vpcId);
+				await deleteSecurityGroup(ec2, sgId);
+				console.log("Security group deleted.");
+			} else {
+				const { loadCredentials } = await import("./oracle/auth.ts");
+				const { listVcns } = await import("./oracle/network.ts");
+				const { listSubnets } = await import("./oracle/instance.ts");
+
+				const creds = loadCredentials();
+				const vcns = await listVcns(creds);
+				const chrVcn = vcns.find(
+					(v) => v.displayName === "chr-vcn" && v.lifecycleState === "AVAILABLE",
+				);
+
+				if (!chrVcn) {
+					console.log("No chr-vcn found to tear down");
+					break;
+				}
+
+				const { ociRequest: req } = await import("./oracle/auth.ts");
+				const igwResp = await req(
+					"GET",
+					"iaas",
+					`/20160918/internetGateways?compartmentId=${encodeURIComponent(creds.compartmentId)}&vcnId=${encodeURIComponent(chrVcn.id)}`,
+					creds,
+				);
+				const igws = igwResp.ok ? ((await igwResp.json()) as Array<{ id: string }>) : [];
+
+				const subs = await listSubnets(creds);
+				const chrSub = subs.find((s) => s.vcnId === chrVcn.id);
+
+				const { teardownNetwork } = await import("./oracle/network.ts");
+				await teardownNetwork(creds, {
+					vcnId: chrVcn.id,
+					subnetId: chrSub?.id || "",
+					internetGatewayId: igws[0]?.id || "",
+					securityListId: chrVcn.defaultSecurityListId,
+					routeTableId: chrVcn.defaultRouteTableId,
+				});
 			}
-
-			// Find IGW
-			const { ociRequest: req } = await import("./oracle/auth.ts");
-			const igwResp = await req(
-				"GET",
-				"iaas",
-				`/20160918/internetGateways?compartmentId=${encodeURIComponent(creds.compartmentId)}&vcnId=${encodeURIComponent(chrVcn.id)}`,
-				creds,
-			);
-			const igws = igwResp.ok ? ((await igwResp.json()) as Array<{ id: string }>) : [];
-
-			const subs = await listSubnets(creds);
-			const chrSub = subs.find((s) => s.vcnId === chrVcn.id);
-
-			const { teardownNetwork } = await import("./oracle/network.ts");
-			await teardownNetwork(creds, {
-				vcnId: chrVcn.id,
-				subnetId: chrSub?.id || "",
-				internetGatewayId: igws[0]?.id || "",
-				securityListId: chrVcn.defaultSecurityListId,
-				routeTableId: chrVcn.defaultRouteTableId,
-			});
 			break;
 		}
 
 		case "launch": {
 			const version = await resolveVersion(channel);
-			const { loadCredentials } = await import("./oracle/auth.ts");
-			const {
-				listAvailabilityDomains,
-				listSubnets,
-				launchInstance,
-				waitForInstance,
-				getInstancePublicIp,
-			} = await import("./oracle/instance.ts");
-			const { setupNetwork } = await import("./oracle/network.ts");
 
-			const creds = loadCredentials();
+			if (provider === "aws") {
+				const { resolveRegion, createEC2Client } = await import("./aws/auth.ts");
+				const { getDefaultVpcId, ensureSecurityGroup } = await import("./aws/network.ts");
+				const { launchInstance, waitForInstance, getInstancePublicIp, instanceTypeForArch } = await import("./aws/instance.ts");
 
-			// Get or create network
-			const stack = await setupNetwork(creds);
+				const region = regionOverride || resolveRegion();
+				const ec2 = createEC2Client(region);
 
-			// Auto-discover AD
-			const ads = await listAvailabilityDomains(creds);
-			if (ads.length === 0) throw new Error("No availability domains found");
+				const amiId = process.env.CHR_AMI_ID;
+				if (!amiId) {
+					throw new Error("Set CHR_AMI_ID env var (from 'chr-armed import' output)");
+				}
 
-			// Need image ID — check env or find by name
-			const imageId = process.env.CHR_IMAGE_ID;
-			if (!imageId) {
-				throw new Error("Set CHR_IMAGE_ID env var (from 'make import-image' output)");
-			}
+				const vpcId = await getDefaultVpcId(ec2);
+				const sgId = await ensureSecurityGroup(ec2, vpcId);
 
-			// Select shape based on architecture
-			const shape = arch === "x86" ? "VM.Standard.E2.1.Micro" : "VM.Standard.A1.Flex";
-			const launchOpts =
-				arch === "x86"
-					? {
-							imageId,
-							displayName: `chr-${version}-x86`,
-							availabilityDomain: ads[0].name,
-							subnetId: stack.subnetId,
-							shape,
-						}
-					: {
-							imageId,
-							displayName: `chr-${version}`,
-							availabilityDomain: ads[0].name,
-							subnetId: stack.subnetId,
-							shape,
-							ocpus: 1,
-							memoryInGBs: 1,
-						};
+				console.log(`Launching ${arch} CHR instance...`);
+				const instanceId = await launchInstance(ec2, {
+					imageId: amiId,
+					instanceType: instanceTypeForArch(arch),
+					securityGroupId: sgId,
+					displayName: `chr-${version}-${arch}`,
+				});
 
-			const instanceId = await launchInstance(creds, launchOpts);
+				await waitForInstance(ec2, instanceId);
+				const publicIp = await getInstancePublicIp(ec2, instanceId);
 
-			const instance = await waitForInstance(creds, instanceId);
-			const publicIp = await getInstancePublicIp(creds, instanceId);
+				console.log(`\nInstance running: ${instanceId}`);
+				if (publicIp) {
+					console.log(`Public IP: ${publicIp}`);
+				}
+				console.log(`Export: CHR_INSTANCE_ID=${instanceId}`);
+			} else {
+				const { loadCredentials } = await import("./oracle/auth.ts");
+				const {
+					listAvailabilityDomains,
+					launchInstance,
+					waitForInstance,
+					getInstancePublicIp,
+				} = await import("./oracle/instance.ts");
+				const { setupNetwork } = await import("./oracle/network.ts");
 
-			console.log(`\nInstance running: ${instance.id}`);
-			if (publicIp) {
-				console.log(`Public IP: ${publicIp}`);
-				console.log(`SSH: ssh admin@${publicIp}`);
-				console.log(`WebFig: https://${publicIp}`);
-				console.log(`WinBox: ${publicIp}:8291`);
+				const creds = loadCredentials();
+				const stack = await setupNetwork(creds);
+
+				const ads = await listAvailabilityDomains(creds);
+				if (ads.length === 0) throw new Error("No availability domains found");
+
+				const imageId = process.env.CHR_IMAGE_ID;
+				if (!imageId) {
+					throw new Error("Set CHR_IMAGE_ID env var (from 'chr-armed import' output)");
+				}
+
+				const shape = arch === "x86" ? "VM.Standard.E2.1.Micro" : "VM.Standard.A1.Flex";
+				const launchOpts =
+					arch === "x86"
+						? {
+								imageId,
+								displayName: `chr-${version}-x86`,
+								availabilityDomain: ads[0].name,
+								subnetId: stack.subnetId,
+								shape,
+							}
+						: {
+								imageId,
+								displayName: `chr-${version}`,
+								availabilityDomain: ads[0].name,
+								subnetId: stack.subnetId,
+								shape,
+								ocpus: 1,
+								memoryInGBs: 1,
+							};
+
+				const instanceId = await launchInstance(creds, launchOpts);
+
+				const instance = await waitForInstance(creds, instanceId);
+				const publicIp = await getInstancePublicIp(creds, instanceId);
+
+				console.log(`\nInstance running: ${instance.id}`);
+				if (publicIp) {
+					console.log(`Public IP: ${publicIp}`);
+					console.log(`SSH: ssh admin@${publicIp}`);
+					console.log(`WebFig: https://${publicIp}`);
+					console.log(`WinBox: ${publicIp}:8291`);
+				}
 			}
 			break;
 		}
 
 		case "provision": {
-			const { loadCredentials } = await import("./oracle/auth.ts");
-			const { provisionInstance } = await import("./provision.ts");
-			const { setupNetwork } = await import("./oracle/network.ts");
-
-			const creds = loadCredentials();
 			const instanceId = process.env.CHR_INSTANCE_ID;
 			if (!instanceId) {
 				throw new Error("Set CHR_INSTANCE_ID env var");
 			}
-
-			// Find the security list from the network stack
-			const stack = await setupNetwork(creds);
 
 			const portsArg = flags.find((a) => a.startsWith("--ports="));
 			const ports = portsArg ? portsArg.replace("--ports=", "").split(",") : ["ssh"];
@@ -394,112 +536,230 @@ async function main() {
 
 			const cleanupOnFailure = flags.includes("--cleanup-on-failure");
 
-			const result = await provisionInstance(creds, {
-				instanceId,
-				securityListId: stack.securityListId,
-				username,
-				openPorts: ports,
-				cleanupOnFailure,
-			});
+			if (provider === "aws") {
+				const { randomBytes } = await import("node:crypto");
+				const { resolveRegion, createEC2Client, createEC2ICClient } = await import("./aws/auth.ts");
+				const { setupSerialConsole, sendConsoleCommands, findDefaultSshKey, findDefaultSshPublicKey } = await import("./aws/console.ts");
+				const { openPorts, ensureSecurityGroup, getDefaultVpcId } = await import("./aws/network.ts");
 
-			console.log(`\nSSH: ssh ${result.username}@<public-ip>`);
+				const region = regionOverride || resolveRegion();
+				const ec2 = createEC2Client(region);
+				const ec2ic = createEC2ICClient(region);
+
+				const user = username || "chr";
+				const password = randomBytes(16).toString("base64url").slice(0, 20);
+
+				// Find SSH key for console connection + RouterOS user setup
+				const sshKeyPath = findDefaultSshKey() || undefined;
+				const sshPubKey = findDefaultSshPublicKey();
+				if (!sshPubKey || !sshKeyPath) {
+					throw new Error("No SSH key found. Need ~/.oci/oci_api_key.pem or ~/.ssh/id_* for serial console");
+				}
+
+				// Push ephemeral key and connect to serial console
+				await setupSerialConsole(ec2ic, instanceId, sshPubKey, region);
+
+				// Build RouterOS provisioning commands (same pattern as OCI provision.ts)
+				const rscCommands = [
+					`/user add name=${user} password="${password}" group=full`,
+					...(sshPubKey ? [`/user ssh-keys import user=${user} public-key-file=/dev/stdin`, sshPubKey] : []),
+					"/user set [find name=admin] disabled=yes",
+					"/ip service set www disabled=yes",
+					"/ip service set api disabled=no",
+					"/ip service set ssh disabled=no",
+				];
+
+				// Send commands via serial console
+				await sendConsoleCommands(instanceId, region, rscCommands, {
+					sshKeyPath,
+					adminPassword: "",
+					firstBoot: true,
+					sshPublicKey: sshPubKey,
+					ec2ic,
+				});
+
+				// Open ports
+				const vpcId = await getDefaultVpcId(ec2);
+				const sgId = await ensureSecurityGroup(ec2, vpcId);
+				await openPorts(ec2, sgId, ports);
+
+				console.log(`\nProvisioned: user=${user}, password=${password}`);
+				console.log(`SSH key added: ${!!sshPubKey}`);
+			} else {
+				const { loadCredentials } = await import("./oracle/auth.ts");
+				const { provisionInstance } = await import("./provision.ts");
+				const { setupNetwork } = await import("./oracle/network.ts");
+
+				const creds = loadCredentials();
+				const stack = await setupNetwork(creds);
+
+				const result = await provisionInstance(creds, {
+					instanceId,
+					securityListId: stack.securityListId,
+					username,
+					openPorts: ports,
+					cleanupOnFailure,
+				});
+
+				console.log(`\nSSH: ssh ${result.username}@<public-ip>`);
+			}
 			break;
 		}
 
 		case "open-ports": {
-			const { loadCredentials } = await import("./oracle/auth.ts");
-			const { setupNetwork, setOpenRules } = await import("./oracle/network.ts");
-
-			const creds = loadCredentials();
-			const stack = await setupNetwork(creds);
-
 			const portsArg = flags.find((a) => a.startsWith("--ports="));
 			const ports = portsArg
 				? portsArg.replace("--ports=", "").split(",")
 				: ["ssh", "webfig", "api"];
 
-			await setOpenRules(creds, stack.securityListId, ports);
+			if (provider === "aws") {
+				const { resolveRegion, createEC2Client } = await import("./aws/auth.ts");
+				const { openPorts, ensureSecurityGroup, getDefaultVpcId } = await import("./aws/network.ts");
+
+				const region = regionOverride || resolveRegion();
+				const ec2 = createEC2Client(region);
+
+				const vpcId = await getDefaultVpcId(ec2);
+				const sgId = await ensureSecurityGroup(ec2, vpcId);
+				await openPorts(ec2, sgId, ports);
+			} else {
+				const { loadCredentials } = await import("./oracle/auth.ts");
+				const { setupNetwork, setOpenRules } = await import("./oracle/network.ts");
+
+				const creds = loadCredentials();
+				const stack = await setupNetwork(creds);
+				await setOpenRules(creds, stack.securityListId, ports);
+			}
 			break;
 		}
 
 		case "close-ports": {
-			const { loadCredentials } = await import("./oracle/auth.ts");
-			const { setupNetwork, setLockedDownRules } = await import("./oracle/network.ts");
+			if (provider === "aws") {
+				const { resolveRegion, createEC2Client } = await import("./aws/auth.ts");
+				const { lockDownSecurityGroup, ensureSecurityGroup, getDefaultVpcId } = await import("./aws/network.ts");
 
-			const creds = loadCredentials();
-			const stack = await setupNetwork(creds);
+				const region = regionOverride || resolveRegion();
+				const ec2 = createEC2Client(region);
 
-			await setLockedDownRules(creds, stack.securityListId);
+				const vpcId = await getDefaultVpcId(ec2);
+				const sgId = await ensureSecurityGroup(ec2, vpcId);
+				await lockDownSecurityGroup(ec2, sgId);
+			} else {
+				const { loadCredentials } = await import("./oracle/auth.ts");
+				const { setupNetwork, setLockedDownRules } = await import("./oracle/network.ts");
+
+				const creds = loadCredentials();
+				const stack = await setupNetwork(creds);
+				await setLockedDownRules(creds, stack.securityListId);
+			}
 			break;
 		}
 
 		case "terminate": {
-			const { loadCredentials } = await import("./oracle/auth.ts");
-			const { terminateInstance } = await import("./oracle/instance.ts");
-
-			const creds = loadCredentials();
 			const instanceId = process.env.CHR_INSTANCE_ID || positional[1];
 			if (!instanceId) {
-				throw new Error("Set CHR_INSTANCE_ID env var or pass instance OCID as argument");
+				throw new Error("Set CHR_INSTANCE_ID env var or pass instance ID as argument");
 			}
-			await terminateInstance(creds, instanceId);
+
+			if (provider === "aws") {
+				const { resolveRegion, createEC2Client } = await import("./aws/auth.ts");
+				const { terminateInstance } = await import("./aws/instance.ts");
+
+				const region = regionOverride || resolveRegion();
+				const ec2 = createEC2Client(region);
+				await terminateInstance(ec2, instanceId);
+			} else {
+				const { loadCredentials } = await import("./oracle/auth.ts");
+				const { terminateInstance } = await import("./oracle/instance.ts");
+
+				const creds = loadCredentials();
+				await terminateInstance(creds, instanceId);
+			}
 			console.log("Instance termination initiated");
 			break;
 		}
 
 		case "ssh": {
-			const { loadCredentials, getOciKeyPath } = await import("./oracle/auth.ts");
-			const { getInstancePublicIp } = await import("./oracle/instance.ts");
-			const { findDefaultSshPublicKey } = await import("./oracle/console.ts");
-
-			const creds = loadCredentials();
 			const instanceId = process.env.CHR_INSTANCE_ID || positional[1];
 			if (!instanceId) {
-				throw new Error("Set CHR_INSTANCE_ID env var or pass instance OCID as argument");
+				throw new Error("Set CHR_INSTANCE_ID env var or pass instance ID as argument");
 			}
-
-			const publicIp = await getInstancePublicIp(creds, instanceId);
-			if (!publicIp) throw new Error("Instance has no public IP");
 
 			const userArg = flags.find((a) => a.startsWith("--user="));
 			const user = userArg ? userArg.replace("--user=", "") : "chr";
 
-			// Find SSH key: prefer ~/.ssh keys, fall back to OCI API key
 			const keyPathArg = flags.find((a) => a.startsWith("--key="));
 			let keyPath = keyPathArg?.replace("--key=", "");
-			if (!keyPath) {
-				// Check ~/.ssh first, then OCI key
-				const { existsSync } = await import("node:fs");
-				const { join } = await import("node:path");
-				const home = process.env.HOME || "";
-				for (const name of ["id_ed25519", "id_rsa", "id_ecdsa"]) {
-					const p = join(home, ".ssh", name);
-					if (existsSync(p)) {
-						keyPath = p;
-						break;
-					}
+
+			if (provider === "aws") {
+				const { resolveRegion, createEC2Client } = await import("./aws/auth.ts");
+				const { getInstancePublicIp } = await import("./aws/instance.ts");
+				const { findDefaultSshKey } = await import("./aws/console.ts");
+
+				const region = regionOverride || resolveRegion();
+				const ec2 = createEC2Client(region);
+				const publicIp = await getInstancePublicIp(ec2, instanceId);
+				if (!publicIp) throw new Error("Instance has no public IP");
+
+				if (!keyPath) {
+					keyPath = findDefaultSshKey() ?? undefined;
 				}
-				if (!keyPath) keyPath = getOciKeyPath() || undefined;
+
+				const sshArgs = [
+					"ssh",
+					...(keyPath ? ["-i", keyPath] : []),
+					"-o", "StrictHostKeyChecking=no",
+					"-o", "UserKnownHostsFile=/dev/null",
+					`${user}@${publicIp}`,
+				];
+
+				console.log(`Connecting: ${sshArgs.join(" ")}`);
+				const proc = Bun.spawn(sshArgs, {
+					stdin: "inherit",
+					stdout: "inherit",
+					stderr: "inherit",
+				});
+				const exitCode = await proc.exited;
+				process.exit(exitCode);
+			} else {
+				const { loadCredentials, getOciKeyPath } = await import("./oracle/auth.ts");
+				const { getInstancePublicIp } = await import("./oracle/instance.ts");
+
+				const creds = loadCredentials();
+				const publicIp = await getInstancePublicIp(creds, instanceId);
+				if (!publicIp) throw new Error("Instance has no public IP");
+
+				if (!keyPath) {
+					const { existsSync } = await import("node:fs");
+					const { join } = await import("node:path");
+					const home = process.env.HOME || "";
+					for (const name of ["id_ed25519", "id_rsa", "id_ecdsa"]) {
+						const p = join(home, ".ssh", name);
+						if (existsSync(p)) {
+							keyPath = p;
+							break;
+						}
+					}
+					if (!keyPath) keyPath = getOciKeyPath() || undefined;
+				}
+
+				const sshArgs = [
+					"ssh",
+					...(keyPath ? ["-i", keyPath] : []),
+					"-o", "StrictHostKeyChecking=no",
+					"-o", "UserKnownHostsFile=/dev/null",
+					`${user}@${publicIp}`,
+				];
+
+				console.log(`Connecting: ${sshArgs.join(" ")}`);
+				const proc = Bun.spawn(sshArgs, {
+					stdin: "inherit",
+					stdout: "inherit",
+					stderr: "inherit",
+				});
+				const exitCode = await proc.exited;
+				process.exit(exitCode);
 			}
-
-			const sshArgs = [
-				"ssh",
-				...(keyPath ? ["-i", keyPath] : []),
-				"-o",
-				"StrictHostKeyChecking=no",
-				"-o",
-				"UserKnownHostsFile=/dev/null",
-				`${user}@${publicIp}`,
-			];
-
-			console.log(`Connecting: ${sshArgs.join(" ")}`);
-			const proc = Bun.spawn(sshArgs, {
-				stdin: "inherit",
-				stdout: "inherit",
-				stderr: "inherit",
-			});
-			const exitCode = await proc.exited;
-			process.exit(exitCode);
 		}
 	}
 }
@@ -507,24 +767,30 @@ async function main() {
 main().catch((err) => {
 	const msg = err instanceof Error ? err.message : String(err);
 
-	// User-friendly hints for common OCI errors
+	// User-friendly hints for common errors
 	if (msg.includes("NotAuthenticated") || msg.includes("401")) {
 		console.error("✗ OCI authentication failed.");
 		console.error("  Check ~/.oci/config — ensure key_file points to your private key");
 		console.error("  and the public key is uploaded to your OCI user's API Keys.");
 	} else if (msg.includes("NotAuthorized") || msg.includes("403")) {
-		console.error("✗ OCI authorization denied.");
-		console.error("  Your user may lack the required IAM policy. Check tenancy policies.");
+		console.error("✗ Authorization denied.");
+		console.error("  Check your IAM policies (OCI) or IAM permissions (AWS).");
 	} else if (msg.includes("Out of host capacity") || msg.includes("out of capacity")) {
 		console.error("✗ No compute capacity available for this shape/region.");
 		console.error("  Try a different availability domain, region, or retry later.");
 		console.error("  ARM64 A1.Flex is heavily oversubscribed on free tier.");
 	} else if (msg.includes("LimitExceeded")) {
-		console.error("✗ OCI service limit exceeded.");
-		console.error("  Free tier allows 2 x86 micro or 4 ARM64 OCPUs. Check running instances.");
+		console.error("✗ Service limit exceeded.");
+		console.error("  Check running instances in your cloud console.");
 	} else if (msg.includes("ENOENT") && msg.includes(".oci")) {
 		console.error("✗ OCI config file not found.");
 		console.error("  Run `oci setup config` to create ~/.oci/config");
+	} else if (msg.includes("Could not load credentials") || msg.includes("CredentialsProviderError")) {
+		console.error("✗ AWS credentials not found.");
+		console.error("  Run `aws configure` to set up ~/.aws/credentials");
+	} else if (msg.includes("UnauthorizedOperation") || msg.includes("AccessDenied")) {
+		console.error("✗ AWS access denied.");
+		console.error("  Check IAM user permissions for EC2, S3, and IAM.");
 	} else {
 		console.error(`✗ ${msg}`);
 	}

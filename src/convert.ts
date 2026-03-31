@@ -10,15 +10,20 @@ import { existsSync, mkdirSync } from "node:fs";
 import { basename, join } from "node:path";
 import { type Arch, chrDownloadUrl, chrImageName } from "./versions.ts";
 
+export type OutputFormat = "qcow2" | "raw";
+
 export interface ConvertOptions {
 	version: string;
 	outputDir: string;
 	cacheDir: string;
 	arch?: Arch;
 	force?: boolean;
+	/** Output format: "qcow2" for OCI (default), "raw" for AWS (skips qemu-img). */
+	format?: OutputFormat;
 }
 
 export interface ConvertResult {
+	/** Path to the qcow2 file (only set when format is "qcow2"). */
 	qcow2Path: string;
 	rawPath: string;
 	version: string;
@@ -137,14 +142,22 @@ export async function convertToQcow2(rawPath: string, outputDir: string): Promis
 	return qcow2Path;
 }
 
-/** Full pipeline: download → unzip → convert to qcow2. */
+/** Full pipeline: download → unzip → (optionally) convert to qcow2. */
 export async function convertImage(opts: ConvertOptions): Promise<ConvertResult> {
 	const arch = opts.arch || "arm64";
-	await checkQemuImg();
+	const format = opts.format || "qcow2";
 
 	const zipPath = await downloadImage(opts.version, opts.cacheDir, arch);
 	const rawPath = await unzipImage(zipPath, opts.outputDir);
-	const qcow2Path = await convertToQcow2(rawPath, opts.outputDir);
 
+	if (format === "raw") {
+		// AWS path: raw image is the final output (no qemu-img needed)
+		console.log(`Done (raw format): ${rawPath}`);
+		return { qcow2Path: rawPath, rawPath, version: opts.version };
+	}
+
+	// OCI path: convert to qcow2
+	await checkQemuImg();
+	const qcow2Path = await convertToQcow2(rawPath, opts.outputDir);
 	return { qcow2Path, rawPath, version: opts.version };
 }

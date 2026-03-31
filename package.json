@@ -37,5 +37,11 @@
 	"devDependencies": {
 		"@biomejs/biome": "^1.9.0"
 	},
-	"dependencies": {}
+	"dependencies": {
+		"@aws-sdk/client-ec2": "^3.1021.0",
+		"@aws-sdk/client-ec2-instance-connect": "^3.1021.0",
+		"@aws-sdk/client-iam": "^3.1021.0",
+		"@aws-sdk/client-s3": "^3.1021.0",
+		"@aws-sdk/client-sts": "^3.1021.0"
+	}
 }
