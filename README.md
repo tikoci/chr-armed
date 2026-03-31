@@ -1,12 +1,16 @@
 # chr-armed
 
-Deploy [MikroTik RouterOS CHR](https://help.mikrotik.com/docs/spaces/ROS/pages/18350234/Cloud+Hosted+Router+CHR) on **Oracle Cloud** and **AWS** — ARM64 and x86, with secure serial console provisioning.
+> **⚠️ Experimental** — This project is a work-in-progress. Individual CLI steps have been tested, but the full end-to-end workflow has not been verified as a single uninterrupted flow. Expect rough edges, missing error handling, and steps that may need manual intervention. Contributions and bug reports welcome.
+
+Deploy [MikroTik RouterOS CHR](https://help.mikrotik.com/docs/spaces/ROS/pages/18350234/Cloud+Hosted+Router+CHR) on **Oracle Cloud** and **AWS** — with secure serial console provisioning.
 
 Handles the full lifecycle: download → convert → upload → import → network → launch → configure → connect. RouterOS is provisioned securely via serial console _before_ any ports are opened to the internet.
 
 **Supported providers:**
 - **Oracle Cloud (OCI)** — Always Free ARM64 (A1.Flex) and x86 (E2.1.Micro)
-- **AWS EC2** — Graviton ARM64 (t4g.micro) and x86 (t3.micro free tier)
+- **AWS EC2** — x86 (t3.micro free tier eligible)
+
+> **Note on ARM64:** OCI ARM64 works. AWS ARM64 (Graviton) does **not** work — the generic CHR image lacks ENA/NVMe drivers required by AWS Nitro instances. See [AWS.md](AWS.md#arm64-on-aws-does-not-work) for details.
 
 ## Quick Start (OCI)
 
@@ -83,11 +87,11 @@ bunx chr-armed setup-aws --provider=aws
 ### 4. Deploy
 
 ```bash
-bunx chr-armed convert stable --arch=arm64 --provider=aws
-bunx chr-armed upload stable --arch=arm64 --provider=aws
-bunx chr-armed import stable --arch=arm64 --provider=aws
+bunx chr-armed convert stable --arch=x86 --provider=aws
+bunx chr-armed upload stable --arch=x86 --provider=aws
+bunx chr-armed import stable --arch=x86 --provider=aws
 bunx chr-armed setup-network --provider=aws
-CHR_AMI_ID=ami-xxx bunx chr-armed launch stable --arch=arm64 --provider=aws
+CHR_AMI_ID=ami-xxx bunx chr-armed launch stable --arch=x86 --provider=aws
 CHR_INSTANCE_ID=i-xxx bunx chr-armed provision --ports=ssh,webfig --provider=aws
 CHR_INSTANCE_ID=i-xxx bunx chr-armed ssh --provider=aws
 ```
@@ -150,6 +154,25 @@ See [DESIGN.md](DESIGN.md) for architectural decisions, [OCI.md](OCI.md) for OCI
 **vmimport role missing (AWS)** — This is a one-time root/admin task. See [AWS.md](AWS.md#root-setup-one-time-5-minutes) for the exact steps.
 
 **Serial console hangs** — OCI requires `ssh-rsa` algorithm support; AWS ephemeral keys expire in 60s.
+
+## Status
+
+**What's been tested (individually, not as a single run):**
+
+| Step | OCI ARM64 | OCI x86 | AWS x86 |
+|------|-----------|---------|---------|
+| Download + convert | ✅ | ✅ | ✅ (no convert needed) |
+| Upload | ✅ | ✅ | ✅ |
+| Import → image | ✅ | ✅ | ✅ |
+| Launch instance | ✅ | ✅ | ✅ |
+| Serial console provision | ✅ | ✅ | ✅ |
+| SSH key auth | ✅ | ✅ | ✅ |
+
+**Known issues:**
+- AWS ARM64 (Graviton) does not work — missing ENA/NVMe drivers
+- OCI ARM64 capacity is limited on free tier — may get "Out of host capacity"
+- The full workflow has not been tested as a single `step 1 → step N` run
+- Requires Bun runtime (not Node.js compatible due to `Bun.spawn`/`Bun.sleep`)
 
 ## License
 
