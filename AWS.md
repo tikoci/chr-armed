@@ -384,11 +384,21 @@ The t3.micro free tier (x86) is excellent for testing but limited to 12 months.
 
 ## What We Haven't Tested Yet
 
-- **ARM64 end-to-end on AWS** — Module code is written but not run through the full pipeline
-- **ENA compatibility** — RouterOS CHR networking on Nitro/ENA
+- **Serial console provisioning on AWS** — The `SendSerialConsoleSSHPublicKey` API call works but the full first-boot flow hasn't been run end-to-end yet. Requires `AmazonEC2InstanceConnectFullAccess` policy on the IAM user.
+- **ENA compatibility** — RouterOS CHR networking on Nitro/ENA (instance booted but network not yet tested post-provision)
 - **Large image sizes** — S3 multipart upload for images > 5 GB
 - **Multiple instances** — Security group sharing across instances
 - **Cross-region deployment** — Different regions with `--region` flag
+
+### Verified (March 2026)
+
+| Step | ARM64 | x86 |
+|------|-------|-----|
+| S3 upload | ✅ | (same code) |
+| ImportSnapshot → AMI | ✅ `ami-0c95ce18e75407441` | not yet tested |
+| Launch t4g.micro | ✅ `i-0348de442ed311c96` / `52.90.239.4` | not yet tested |
+| Serial console provision | ❌ blocked by IAM policy | not yet tested |
+| SSH connect | not yet tested | not yet tested |
 
 ## References
 
