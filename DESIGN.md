@@ -80,7 +80,49 @@ We added x86 support to unblock testing while ARM64 capacity is unavailable. The
 
 This wasn't originally planned but proved valuable — all the serial console, security, and provisioning code was developed and debugged on x86.
 
-## Git Commit Messages as Agentic Memory
+## AWS SDK v3 Over CLI Wrapping
+
+**Decision:** Use `@aws-sdk/client-ec2`, `client-s3`, `client-ec2-instance-connect`, `client-iam`, and `client-sts` packages instead of shelling out to `aws` CLI.
+
+**Reasoning:**
+- AWS SDK v3 is modular — only import clients you need
+- Typed responses with proper interfaces
+- Built-in retry, pagination, and error handling
+- AWS credential chain works automatically (`~/.aws/credentials`, env vars, instance profile)
+- No need to parse JSON CLI output
+
+**Trade-off:** This adds ~104 npm packages as dependencies (compared to zero for OCI). The OCI path uses raw REST API with manual RSA-SHA256 signing. We accepted this asymmetry because:
+1. AWS SDK v3 is well-maintained and widely used
+2. AWS request signing (SigV4) is much more complex than OCI's RSA-SHA256
+3. The AWS SDK works with Bun despite not being officially supported
+4. Re-implementing SigV4 would be fragile and error-prone
+
+## AWS Image Format: RAW (Not QCOW2)
+
+AWS `ImportSnapshot` accepts RAW disk images directly. This means:
+- **AWS path skips `qemu-img` entirely** — no QCOW2 conversion needed
+- `convert.ts` gained a `format` option: `"raw"` for AWS, `"qcow2"` for OCI
+- Fewer prerequisites for AWS-only users
+
+## AWS Networking: Default VPC (Not Custom VPC)
+
+Unlike OCI which requires creating a VCN + subnet + route table + internet gateway, AWS provides a default VPC in every region. We use the default VPC and just create a security group.
+
+**Why not a custom VPC?** Simplicity. The default VPC has everything needed — public subnets, internet gateway, route tables. A custom VPC would add complexity without benefit for CHR use cases.
+
+## AWS vmimport: Service Role Requirement
+
+AWS VM Import requires an IAM role named exactly `vmimport` with a trust policy for `vmie.amazonaws.com`. This is a one-time setup but often requires account-admin privileges.
+
+**Design choice:** The `setup-aws` command attempts to create the role. If IAM permissions are insufficient, it prints the exact JSON policies needed for manual creation by an admin. This handles both the "power user" and "restricted user" cases.
+
+## Provider Flag: `--provider=oci|aws`
+
+Rather than separate binaries or sub-commands (`chr-armed-oci`, `chr-armed-aws`), we use a `--provider` flag. Each command branches internally to OCI or AWS code paths. This keeps the CLI surface simple — same commands for both providers, just different backends.
+
+**Default is `oci`** to maintain backward compatibility with existing users.
+
+
 
 Agents working on this project should write detailed commit messages that summarize:
 - What changed and why
