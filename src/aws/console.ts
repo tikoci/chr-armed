@@ -72,7 +72,8 @@ export async function sendConsoleCommands(
 	const isFirstBoot = opts.firstBoot !== false;
 	const loginTimeout = opts.loginTimeoutMs ?? 120_000;
 
-	// Push the SSH key (ephemeral, 60s validity)
+	// Push ephemeral SSH key (valid 60s — must connect immediately after)
+	console.log(`Pushing SSH key to serial console for ${instanceId}...`);
 	await opts.ec2ic.send(
 		new SendSerialConsoleSSHPublicKeyCommand({
 			InstanceId: instanceId,
@@ -80,6 +81,7 @@ export async function sendConsoleCommands(
 			SSHPublicKey: opts.sshPublicKey,
 		}),
 	);
+	console.log("✓ SSH key pushed (valid for 60 seconds)");
 
 	const endpoint = `serial-console.ec2-instance-connect.${region}.aws`;
 	const target = `${instanceId}.port0@${endpoint}`;
@@ -165,17 +167,20 @@ export async function sendConsoleCommands(
 	if (isFirstBoot) {
 		write("admin\r");
 		if (!(await waitFor("Password:"))) throw new Error("No password prompt detected");
-		write("\r"); // empty password
+		await Bun.sleep(500);
+		write("\r"); // empty password on first boot
 
-		if (!(await waitFor("[Y/n]:"))) throw new Error("No license prompt detected");
+		// RouterOS may show a software license prompt
+		if (!(await waitFor("[Y/n]:", 15_000))) throw new Error("No license prompt detected");
+		await Bun.sleep(500);
 		write("n\r");
 
-		if (!(await waitFor("new password>"))) throw new Error("No new password prompt");
-		await Bun.sleep(300);
+		if (!(await waitFor("new password>", 10_000))) throw new Error("No new password prompt");
+		await Bun.sleep(500);
 		write(`${password}\r`);
 
-		if (!(await waitFor("repeat new password>"))) throw new Error("No repeat password prompt");
-		await Bun.sleep(300);
+		if (!(await waitFor("repeat new password>", 10_000))) throw new Error("No repeat password prompt");
+		await Bun.sleep(500);
 		write(`${password}\r`);
 
 		if (!(await waitFor("> ", 15_000))) {

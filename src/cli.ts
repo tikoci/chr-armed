@@ -539,12 +539,16 @@ async function main() {
 			if (provider === "aws") {
 				const { randomBytes } = await import("node:crypto");
 				const { resolveRegion, createEC2Client, createEC2ICClient } = await import("./aws/auth.ts");
-				const { setupSerialConsole, sendConsoleCommands, findDefaultSshKey, findDefaultSshPublicKey } = await import("./aws/console.ts");
+				const { sendConsoleCommands, findDefaultSshKey, findDefaultSshPublicKey } = await import("./aws/console.ts");
 				const { openPorts, ensureSecurityGroup, getDefaultVpcId } = await import("./aws/network.ts");
+				const { ensureRunning } = await import("./aws/instance.ts");
 
 				const region = regionOverride || resolveRegion();
 				const ec2 = createEC2Client(region);
 				const ec2ic = createEC2ICClient(region);
+
+				// Ensure instance is running (start it if stopped — CHR may stop after first boot)
+				await ensureRunning(ec2, instanceId);
 
 				const user = username || "chr";
 				const password = randomBytes(16).toString("base64url").slice(0, 20);
@@ -553,26 +557,25 @@ async function main() {
 				const sshKeyPath = findDefaultSshKey() || undefined;
 				const sshPubKey = findDefaultSshPublicKey();
 				if (!sshPubKey || !sshKeyPath) {
-					throw new Error("No SSH key found. Need ~/.oci/oci_api_key.pem or ~/.ssh/id_* for serial console");
+					throw new Error("No SSH key found. Need ~/.ssh/id_* for serial console");
 				}
 
-				// Push ephemeral key and connect to serial console
-				await setupSerialConsole(ec2ic, instanceId, sshPubKey, region);
-
 				// Build RouterOS provisioning commands (same pattern as OCI provision.ts)
+				// Use inline /user ssh-keys add (not import) — works over serial console
 				const rscCommands = [
 					`/user add name=${user} password="${password}" group=full`,
-					...(sshPubKey ? [`/user ssh-keys import user=${user} public-key-file=/dev/stdin`, sshPubKey] : []),
+					...(sshPubKey ? [`/user ssh-keys add user=${user} key="${sshPubKey}"`] : []),
 					"/user set [find name=admin] disabled=yes",
 					"/ip service set www disabled=yes",
 					"/ip service set api disabled=no",
 					"/ip service set ssh disabled=no",
 				];
 
-				// Send commands via serial console
+				// Send commands via serial console (pushes SSH key + connects + interacts)
+				// adminPassword is used for the first-boot password change prompt
 				await sendConsoleCommands(instanceId, region, rscCommands, {
 					sshKeyPath,
-					adminPassword: "",
+					adminPassword: password,
 					firstBoot: true,
 					sshPublicKey: sshPubKey,
 					ec2ic,

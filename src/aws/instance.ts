@@ -9,6 +9,7 @@ import {
 	DescribeInstancesCommand,
 	type EC2Client,
 	RunInstancesCommand,
+	StartInstancesCommand,
 	TerminateInstancesCommand,
 	waitUntilInstanceRunning,
 } from "@aws-sdk/client-ec2";
@@ -81,6 +82,58 @@ export async function waitForInstance(
 	} catch {
 		throw new Error(`Instance ${instanceId} did not reach running state within ${timeoutMs / 1000}s`);
 	}
+}
+
+/** Ensure an instance is running — start it if stopped. */
+export async function ensureRunning(
+	ec2: EC2Client,
+	instanceId: string,
+): Promise<void> {
+	const result = await ec2.send(
+		new DescribeInstancesCommand({ InstanceIds: [instanceId] }),
+	);
+	const state = result.Reservations?.[0]?.Instances?.[0]?.State?.Name;
+
+	if (state === "running") return;
+
+	if (state === "stopped") {
+		console.log(`Instance ${instanceId} is stopped — starting it...`);
+		await ec2.send(new StartInstancesCommand({ InstanceIds: [instanceId] }));
+		await waitForInstance(ec2, instanceId);
+		// Minimal wait — RouterOS CHR may shut itself down quickly if license not accepted
+		console.log("Waiting 5s for serial console readiness...");
+		await Bun.sleep(5_000);
+		return;
+	}
+
+	if (state === "pending") {
+		await waitForInstance(ec2, instanceId);
+		return;
+	}
+
+	if (state === "stopping") {
+		console.log(`Instance ${instanceId} is stopping — waiting, then restarting...`);
+		await waitForStopped(ec2, instanceId);
+		await ec2.send(new StartInstancesCommand({ InstanceIds: [instanceId] }));
+		await waitForInstance(ec2, instanceId);
+		console.log("Waiting 5s for serial console readiness...");
+		await Bun.sleep(5_000);
+		return;
+	}
+
+	throw new Error(`Instance ${instanceId} is in state "${state}" — cannot provision`);
+}
+
+/** Wait for instance to reach stopped state. */
+async function waitForStopped(ec2: EC2Client, instanceId: string, timeoutMs = 120_000): Promise<void> {
+	const start = Date.now();
+	while (Date.now() - start < timeoutMs) {
+		const r = await ec2.send(new DescribeInstancesCommand({ InstanceIds: [instanceId] }));
+		const state = r.Reservations?.[0]?.Instances?.[0]?.State?.Name;
+		if (state === "stopped") return;
+		await Bun.sleep(5_000);
+	}
+	throw new Error(`Instance ${instanceId} did not stop within ${timeoutMs / 1000}s`);
 }
 
 /** Get the public IP of an instance. */

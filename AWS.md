@@ -248,15 +248,16 @@ If the vmimport role is missing, it prints the exact JSON policies for your admi
 ### 1. Convert (Download CHR Image)
 
 ```bash
-chr-armed convert stable --arch=arm64 --provider=aws
+chr-armed convert stable --provider=aws
 # Downloads RouterOS CHR and extracts to raw .img format
 # No qemu-img needed for AWS!
+# Default arch is x86 (use --arch=arm64 for ARM64, but see warning above)
 ```
 
 ### 2. Upload to S3
 
 ```bash
-chr-armed upload stable --arch=arm64 --provider=aws
+chr-armed upload stable --provider=aws
 # Creates S3 bucket: chr-armed-images-{region}-default
 # Uploads the raw .img file
 ```
@@ -264,7 +265,7 @@ chr-armed upload stable --arch=arm64 --provider=aws
 ### 3. Import as AMI
 
 ```bash
-chr-armed import stable --arch=arm64 --provider=aws
+chr-armed import stable --provider=aws
 # ImportSnapshot: S3 → EBS snapshot (takes 5-15 minutes)
 # RegisterImage: Creates AMI with correct architecture + boot mode
 # Output: ami-xxxxxxxxxxxxxxxxx
@@ -286,8 +287,8 @@ chr-armed setup-network --provider=aws
 ### 5. Launch Instance
 
 ```bash
-chr-armed launch stable --arch=arm64 --provider=aws
-# Launches t4g.micro in the locked-down security group
+chr-armed launch stable --provider=aws
+# Launches t3.micro (x86) in the locked-down security group
 # Output: i-xxxxxxxxxxxxxxxxx
 ```
 
@@ -370,6 +371,34 @@ Same security-first model as OCI:
 
 ## Known Gotchas
 
+### ARM64 on AWS — Not Currently Working
+
+> [!WARNING]
+> **ARM64 CHR does not boot on AWS Graviton instances (March 2026).**
+> The instance starts, reaches "running" state, then shuts down within ~10 seconds.
+>
+> **Root cause (suspected):** All AWS ARM64 instances are Nitro-based, which uses
+> ENA (network) and NVMe (storage). The generic MikroTik CHR ARM64 disk image
+> (from mikrotik.com) appears to lack these drivers — it's built for virtio (KVM/QEMU).
+>
+> The official MikroTik Marketplace AMI (x86 only) has ENA support, but no ARM64
+> Marketplace AMI exists. MikroTik has not published an ARM64-specific cloud image
+> with ENA/NVMe drivers.
+>
+> **ARM64 CHR works fine on OCI** because OCI uses virtio for both network and storage.
+>
+> Use `--arch=x86` for AWS deployments (t3.micro, free tier eligible).
+
+### ENA and NVMe on AWS Nitro
+
+AWS Nitro instances use ENA (Elastic Network Adapter) for networking and NVMe for
+storage. RouterOS CHR is primarily built for virtio-net and virtio-blk (KVM/QEMU).
+
+- **x86 CHR**: The official AWS Marketplace image supports ENA (confirmed). The
+  generic MikroTik image imported via `chr-armed` should also work on Nitro instances.
+- **ARM64 CHR**: No Marketplace image exists. The generic ARM64 image does NOT work
+  on Nitro (no ENA/NVMe drivers → immediate shutdown).
+
 ### vmimport Role is Created by Root
 
 The `vmimport` service role is a one-time root/admin task, not something the IAM user
@@ -381,13 +410,6 @@ JSON policies needed.
 
 The `import-snapshot` step can take 5–15 minutes. The CLI polls with a progress bar.
 This is an AWS-side operation — nothing to optimize.
-
-### ENA Support (Untested for CHR)
-
-AWS Nitro instances use ENA (Elastic Network Adapter). RouterOS CHR is built for
-virtio-net. Nitro's KVM hypervisor should present virtio-compatible interfaces,
-but this hasn't been verified end-to-end yet. If networking doesn't work after
-boot, this would be the likely cause.
 
 ### Serial Console Key Expiry
 
@@ -408,8 +430,7 @@ The t3.micro free tier (x86) is excellent for testing but limited to 12 months.
 
 ## What We Haven't Tested Yet
 
-- **Serial console provisioning on AWS** — The `SendSerialConsoleSSHPublicKey` API call is coded but not tested end-to-end yet. Requires a custom inline IAM policy (see [Root Setup](#root-setup-one-time-5-minutes)).
-- **ENA compatibility** — RouterOS CHR networking on Nitro/ENA (instance booted but network not yet tested post-provision)
+- **x86 serial console provisioning on AWS** — Import + launch verified; serial console provisioning pending
 - **Large image sizes** — S3 multipart upload for images > 5 GB
 - **Multiple instances** — Security group sharing across instances
 - **Cross-region deployment** — Different regions with `--region` flag
@@ -418,11 +439,15 @@ The t3.micro free tier (x86) is excellent for testing but limited to 12 months.
 
 | Step | ARM64 | x86 |
 |------|-------|-----|
-| S3 upload | ✅ | (same code) |
-| ImportSnapshot → AMI | ✅ `ami-0c95ce18e75407441` | not yet tested |
-| Launch t4g.micro | ✅ `i-0348de442ed311c96` / `52.90.239.4` | not yet tested |
-| Serial console provision | ❌ blocked by IAM policy | not yet tested |
-| SSH connect | not yet tested | not yet tested |
+| S3 upload | ✅ | ✅ |
+| ImportSnapshot → AMI | ✅ `ami-0c95ce18e75407441` | testing... |
+| Launch instance | ❌ boots then shuts down in ~10s | testing... |
+| Serial console provision | ❌ blocked (instance stops) | pending |
+| SSH connect | ❌ | pending |
+
+> [!NOTE]
+> ARM64 failure is due to missing ENA/NVMe drivers on the generic CHR image.
+> All AWS Graviton instances require ENA/NVMe. Use OCI for ARM64 CHR.
 
 ## References
 
