@@ -94,9 +94,13 @@ export function generateProvisionScript(
 		"# Disable default admin user",
 		"/user set [find name=admin] disabled=yes",
 		"",
-		"# Basic input firewall (allow established, drop the rest)",
+		"# Basic input firewall (allow management + established, drop the rest)",
 		'/ip firewall filter add chain=input connection-state=established,related action=accept comment="chr-armed: allow established"',
 		'/ip firewall filter add chain=input protocol=icmp action=accept comment="chr-armed: allow ICMP"',
+		'/ip firewall filter add chain=input protocol=tcp dst-port=22 action=accept comment="chr-armed: SSH"',
+		'/ip firewall filter add chain=input protocol=tcp dst-port=80,443 action=accept comment="chr-armed: WebFig"',
+		'/ip firewall filter add chain=input protocol=tcp dst-port=8291 action=accept comment="chr-armed: WinBox"',
+		'/ip firewall filter add chain=input protocol=tcp dst-port=8728,8729 action=accept comment="chr-armed: API"',
 		'/ip firewall filter add chain=input action=drop comment="chr-armed: drop all other input"',
 		"",
 		"# Set system identity",
@@ -114,9 +118,10 @@ export function generateProvisionScript(
  * This is the main orchestration function that:
  * 1. Locks down the security list
  * 2. Creates a console connection
- * 3. Sends the configuration script
- * 4. Opens the requested ports
- * 5. Cleans up the console connection
+ * 3. Handles first-boot flow (license, admin password) via serial console
+ * 4. Sends provisioning commands (add user, SSH key, firewall)
+ * 5. Opens the requested ports
+ * 6. Cleans up the console connection
  */
 export async function provisionInstance(
 	creds: OciCredentials,
@@ -135,35 +140,35 @@ export async function provisionInstance(
 
 	// Step 2: Create console connection
 	console.log("\nStep 2: Creating serial console connection...");
-	const consolePubKey = sshPublicKey;
-	if (!consolePubKey) {
+	if (!sshPublicKey) {
 		throw new Error("SSH public key required for console connection. Check ~/.ssh/id_*.pub");
 	}
 
-	const conn = await createConsoleConnection(creds, opts.instanceId, consolePubKey);
+	const conn = await createConsoleConnection(creds, opts.instanceId, sshPublicKey);
 	try {
 		const activeConn = await waitForConsoleConnection(creds, conn.id);
 
 		// Step 3: Wait for RouterOS to boot, then send config
-		console.log("\nStep 3: Waiting for RouterOS boot (30s)...");
-		await Bun.sleep(30_000);
+		console.log("\nStep 3: Waiting for RouterOS boot (45s)...");
+		await Bun.sleep(45_000);
 
-		console.log("Sending configuration via serial console...");
+		// Generate provisioning commands (run after first-boot login)
 		const script = generateProvisionScript(username, password, sshPublicKey);
 		const commands = script.split("\n").filter((l) => l && !l.startsWith("#"));
 
-		const output = await sendConsoleCommands(
-			activeConn.connectionString,
-			commands,
-			opts.sshKeyPath,
-		);
+		console.log("Sending configuration via serial console (first-boot)...");
+		const output = await sendConsoleCommands(activeConn.connectionString, commands, {
+			sshKeyPath: opts.sshKeyPath,
+			adminPassword: password,
+			firstBoot: true,
+		});
 
 		const success = output.includes("CHR-ARMED-PROVISIONED") || output.includes("CHR-ARMED-DONE");
 		if (success) {
 			console.log("✓ Configuration applied successfully");
 		} else {
 			console.warn("⚠ Could not verify configuration (output may be delayed)");
-			console.log("Console output:", output.slice(-500));
+			console.log("Console output (last 500 chars):", output.slice(-500));
 		}
 
 		// Step 4: Open ports

@@ -44,12 +44,15 @@ export async function resolveAllVersions(): Promise<VersionInfo[]> {
 	return results;
 }
 
-/** Build the MikroTik download URL for a CHR ARM64 image. */
-export function chrDownloadUrl(version: string): string {
-	return `https://download.mikrotik.com/routeros/${version}/chr-${version}-arm64.img.zip`;
+export type Arch = "arm64" | "x86";
+
+/** Build the MikroTik download URL for a CHR image. */
+export function chrDownloadUrl(version: string, arch: Arch = "arm64"): string {
+	const suffix = arch === "arm64" ? "-arm64" : "";
+	return `https://download.mikrotik.com/routeros/${version}/chr-${version}${suffix}.img.zip`;
 }
 
 /** Build the expected image filename. */
-export function chrImageName(version: string): string {
-	return `chr-${version}-arm64`;
+export function chrImageName(version: string, arch: Arch = "arm64"): string {
+	return `chr-${version}-${arch}`;
 }

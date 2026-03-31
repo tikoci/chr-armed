@@ -64,15 +64,11 @@ export async function launchInstance(creds: OciCredentials, opts: LaunchOptions)
 
 	console.log(`Launching instance: ${opts.displayName} (${shape})`);
 
-	const body = {
+	const body: Record<string, unknown> = {
 		compartmentId,
 		displayName: opts.displayName,
 		availabilityDomain: opts.availabilityDomain,
 		shape,
-		shapeConfig: {
-			ocpus: opts.ocpus || 1,
-			memoryInGBs: opts.memoryInGBs || 1,
-		},
 		sourceDetails: {
 			sourceType: "image",
 			imageId: opts.imageId,
@@ -82,6 +78,14 @@ export async function launchInstance(creds: OciCredentials, opts: LaunchOptions)
 			assignPublicIp: true,
 		},
 	};
+
+	// Flex shapes need explicit OCPU/memory config
+	if (shape.includes(".Flex")) {
+		body.shapeConfig = {
+			ocpus: opts.ocpus || 1,
+			memoryInGBs: opts.memoryInGBs || 1,
+		};
+	}
 
 	const response = await ociRequest("POST", SERVICE, "/20160918/instances", creds, body);
 	if (!response.ok) {

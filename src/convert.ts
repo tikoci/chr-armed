@@ -8,12 +8,13 @@
 
 import { existsSync, mkdirSync } from "node:fs";
 import { basename, join } from "node:path";
-import { chrDownloadUrl, chrImageName } from "./versions.ts";
+import { type Arch, chrDownloadUrl, chrImageName } from "./versions.ts";
 
 export interface ConvertOptions {
 	version: string;
 	outputDir: string;
 	cacheDir: string;
+	arch?: Arch;
 	force?: boolean;
 }
 
@@ -37,12 +38,16 @@ export async function checkQemuImg(): Promise<void> {
 	}
 }
 
-/** Download CHR ARM64 image if not cached. */
-export async function downloadImage(version: string, cacheDir: string): Promise<string> {
+/** Download CHR image if not cached. */
+export async function downloadImage(
+	version: string,
+	cacheDir: string,
+	arch: Arch = "arm64",
+): Promise<string> {
 	mkdirSync(cacheDir, { recursive: true });
 
-	const url = chrDownloadUrl(version);
-	const zipName = `${chrImageName(version)}.img.zip`;
+	const url = chrDownloadUrl(version, arch);
+	const zipName = `${chrImageName(version, arch)}.img.zip`;
 	const zipPath = join(cacheDir, zipName);
 
 	if (existsSync(zipPath)) {
@@ -56,8 +61,10 @@ export async function downloadImage(version: string, cacheDir: string): Promise<
 		throw new Error(`Download failed: ${response.status} ${response.statusText} for ${url}`);
 	}
 
-	await Bun.write(zipPath, response);
-	console.log(`Saved: ${zipPath}`);
+	// Stream to disk — Bun.write(path, Response) can hang on large files
+	const arrayBuf = await response.arrayBuffer();
+	await Bun.write(zipPath, arrayBuf);
+	console.log(`Saved: ${zipPath} (${(arrayBuf.byteLength / 1024 / 1024).toFixed(1)} MB)`);
 	return zipPath;
 }
 
@@ -84,9 +91,20 @@ export async function unzipImage(zipPath: string, outputDir: string): Promise<st
 		throw new Error(`unzip failed: ${stderr}`);
 	}
 
-	// MikroTik zips contain the .img file directly
+	// MikroTik x86 zips contain chr-X.Y.Z.img (no arch suffix) but we
+	// name the zip chr-X.Y.Z-x86.img.zip. Rename to our convention.
 	if (!existsSync(imgPath)) {
-		throw new Error(`Expected ${imgPath} after unzip, but not found`);
+		const { readdirSync, renameSync } = await import("node:fs");
+		const extracted = readdirSync(outputDir).find(
+			(f) => f.endsWith(".img") && !f.includes("-arm64"),
+		);
+		if (extracted) {
+			const extractedPath = join(outputDir, extracted);
+			console.log(`Renaming: ${extracted} → ${imgName}`);
+			renameSync(extractedPath, imgPath);
+		} else {
+			throw new Error(`Expected ${imgPath} after unzip, but not found`);
+		}
 	}
 
 	return imgPath;
@@ -121,9 +139,10 @@ export async function convertToQcow2(rawPath: string, outputDir: string): Promis
 
 /** Full pipeline: download → unzip → convert to qcow2. */
 export async function convertImage(opts: ConvertOptions): Promise<ConvertResult> {
+	const arch = opts.arch || "arm64";
 	await checkQemuImg();
 
-	const zipPath = await downloadImage(opts.version, opts.cacheDir);
+	const zipPath = await downloadImage(opts.version, opts.cacheDir, arch);
 	const rawPath = await unzipImage(zipPath, opts.outputDir);
 	const qcow2Path = await convertToQcow2(rawPath, opts.outputDir);
 

@@ -105,73 +105,191 @@ export async function deleteConsoleConnection(
 /**
  * Send commands to RouterOS via the serial console SSH connection.
  *
- * The OCI console connectionString is an SSH command like:
- *   ssh -o ProxyCommand='ssh -W %h:%p ...' ocid1.instance...
+ * Uses prompt detection (not fixed delays) to handle the RouterOS first-boot
+ * flow reliably. Reads stdout asynchronously and waits for each expected prompt
+ * before sending the next response.
  *
- * We parse it and use Bun.spawn to execute SSH with the commands piped to stdin.
- * RouterOS serial console accepts .rsc script input line by line.
+ * First-boot flow:
+ * 1. Press Enter → wait for "Login:" → type admin
+ * 2. Wait for "Password:" → Enter (empty)
+ * 3. Wait for "[Y/n]:" → n (decline license)
+ * 4. Wait for "new password>" → type password
+ * 5. Wait for "repeat new password>" → type password again
+ * 6. Wait for "> " → send provisioning commands
+ *
+ * Subsequent boot flow:
+ * 1. Press Enter → wait for "Login:" → type admin
+ * 2. Wait for "Password:" → type password
+ * 3. Wait for "> " → send commands
  */
 export async function sendConsoleCommands(
 	connectionString: string,
 	commands: string[],
-	sshKeyPath?: string,
+	opts?: {
+		sshKeyPath?: string;
+		/** Password to set during first-boot, or to use for login on subsequent boots */
+		adminPassword?: string;
+		/** Whether this is a first-boot (needs license + password change flow) */
+		firstBoot?: boolean;
+	},
 ): Promise<string> {
-	// The connectionString from OCI looks like:
-	// ssh -o ProxyCommand='ssh -W %h:%p -p 443 ocid1...@instance-console.us-sanjose-1...'
-	//   ocid1.instance...@instance-console.us-sanjose-1...
-	// We need to execute it with our SSH key and pipe commands
-
-	const keyPath = sshKeyPath || findDefaultSshKey();
+	const keyPath = opts?.sshKeyPath || findDefaultSshKey();
 	if (!keyPath) {
 		throw new Error("No SSH private key found. Provide path or ensure ~/.ssh/id_* exists.");
 	}
 
-	// Build the script to send — RouterOS accepts commands line by line
-	// Add a delay marker and a known output to detect completion
-	const script = [
-		"", // empty line to clear any prompt
-		...commands,
-		':put "---CHR-ARMED-DONE---"',
-	].join("\n");
+	const password = opts?.adminPassword || "changeme";
+	const isFirstBoot = opts?.firstBoot !== false;
 
-	console.log(`Sending ${commands.length} commands via serial console...`);
+	console.log(
+		`Sending ${commands.length} commands via serial console (firstBoot=${isFirstBoot})...`,
+	);
 
-	// Parse the connection string into SSH args
 	const sshArgs = parseConnectionString(connectionString, keyPath);
+	const encoder = new TextEncoder();
+	const decoder = new TextDecoder();
 
-	const proc = Bun.spawn(["ssh", ...sshArgs], {
-		stdin: new Blob([`${script}\n`]),
+	const proc = Bun.spawn(["ssh", "-tt", ...sshArgs], {
+		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",
-		env: {
-			...process.env,
-			// Disable host key checking for console connections
-			SSH_AUTH_SOCK: "",
-		},
+		env: { ...process.env, SSH_AUTH_SOCK: "", TERM: "dumb" },
 	});
 
-	// Read output with timeout
-	const timeout = setTimeout(() => proc.kill(), 60_000);
-	const stdout = await new Response(proc.stdout).text();
-	const stderr = await new Response(proc.stderr).text();
-	clearTimeout(timeout);
+	const write = (text: string) => proc.stdin.write(encoder.encode(text));
 
-	if (stderr && !stderr.includes("Warning")) {
-		console.warn(`Console stderr: ${stderr.slice(0, 200)}`);
+	// Background reader accumulates all stdout into a buffer
+	let buffer = "";
+	let streamDone = false;
+	const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+	const bgDone = (async () => {
+		try {
+			for (;;) {
+				const { value, done } = await reader.read();
+				if (done) break;
+				if (value) buffer += decoder.decode(value, { stream: true });
+			}
+		} catch {
+			/* stream closed */
+		}
+		streamDone = true;
+	})();
+
+	// Sequential prompt matching — each waitFor searches only NEW buffer content
+	let matchOffset = 0;
+
+	async function waitFor(pattern: string, timeoutMs = 30_000): Promise<boolean> {
+		const start = Date.now();
+		while (Date.now() - start < timeoutMs) {
+			const idx = buffer.indexOf(pattern, matchOffset);
+			if (idx >= 0) {
+				matchOffset = idx + pattern.length;
+				return true;
+			}
+			if (streamDone) return false;
+			await Bun.sleep(500);
+		}
+		console.warn(
+			`waitFor("${pattern}") timed out. Buffer tail: ${buffer.slice(-200).replace(/\r?\n/g, "\\n")}`,
+		);
+		return false;
 	}
 
-	return stdout;
+	// --- SSH connection establishment ---
+	// Use \r only (not \r\n) — on a serial console PTY, \r is Enter.
+	// Sending \r\n causes two line endings: \r submits, \n submits again
+	// (empty), which breaks password-change prompts.
+	await Bun.sleep(5_000);
+
+	// Press Enter to trigger login prompt
+	write("\r");
+	await Bun.sleep(2_000);
+	write("\r");
+
+	if (isFirstBoot) {
+		// First-boot: admin + empty password → license → password change
+		if (!(await waitFor("Login:"))) throw new Error("No login prompt detected");
+		write("admin\r");
+
+		if (!(await waitFor("Password:"))) throw new Error("No password prompt detected");
+		write("\r"); // empty password
+
+		if (!(await waitFor("[Y/n]:"))) throw new Error("No license prompt detected");
+		write("n\r");
+
+		// Password change — wait for each prompt individually
+		if (!(await waitFor("new password>"))) throw new Error("No new password prompt");
+		await Bun.sleep(300);
+		write(`${password}\r`);
+
+		if (!(await waitFor("repeat new password>"))) throw new Error("No repeat password prompt");
+		await Bun.sleep(300);
+		write(`${password}\r`);
+
+		if (!(await waitFor("> ", 15_000))) {
+			console.warn("Did not detect CLI prompt after password change");
+		}
+	} else {
+		// Subsequent boot: login with known password
+		if (!(await waitFor("Login:"))) throw new Error("No login prompt detected");
+		write("admin\r");
+
+		if (!(await waitFor("Password:"))) throw new Error("No password prompt detected");
+		write(`${password}\r`);
+
+		if (!(await waitFor("> ", 15_000))) {
+			console.warn("Did not detect CLI prompt after login");
+		}
+	}
+
+	// Send each command with delay (prompt-per-command is unreliable due to
+	// multi-line output and repeated "> " in error messages)
+	for (const cmd of commands) {
+		write(`${cmd}\r`);
+		await Bun.sleep(1_500);
+	}
+
+	// Completion marker
+	write(':put "---CHR-ARMED-DONE---"\r');
+	await waitFor("CHR-ARMED-DONE", 10_000);
+
+	// Clean shutdown
+	proc.stdin.end();
+	const killTimeout = setTimeout(() => proc.kill(), 10_000);
+	await proc.exited;
+	clearTimeout(killTimeout);
+	await Promise.race([bgDone, Bun.sleep(2_000)]);
+
+	const stderr = await new Response(proc.stderr).text();
+	if (stderr && !stderr.includes("Warning") && !stderr.includes("known_hosts")) {
+		console.warn(`Console stderr: ${stderr.slice(0, 300)}`);
+	}
+
+	return buffer;
 }
 
 /** Parse OCI console connection string into SSH arguments. */
 function parseConnectionString(connectionString: string, keyPath: string): string[] {
-	// Extract the ProxyCommand and target from the connection string
+	// Connection string format:
+	// ssh -o ProxyCommand='ssh -W %h:%p -p 443 <conn-ocid>@instance-console.<region>...' <instance-ocid>
 	const proxyMatch = connectionString.match(/ProxyCommand='([^']+)'/);
-	const targetMatch = connectionString.match(/'\s+(\S+@\S+)\s*$/);
+	const targetMatch = connectionString.match(/'\s+(\S+)\s*$/);
 
 	if (!proxyMatch || !targetMatch) {
 		throw new Error(`Cannot parse console connection string: ${connectionString}`);
 	}
+
+	// Inject key + host-key options into the ProxyCommand's inner ssh too
+	// OCI serial console uses ssh-rsa which modern OpenSSH disables by default
+	const sshOpts = [
+		`-i ${keyPath}`,
+		"-o StrictHostKeyChecking=no",
+		"-o UserKnownHostsFile=/dev/null",
+		"-o HostKeyAlgorithms=+ssh-rsa",
+		"-o PubkeyAcceptedAlgorithms=+ssh-rsa",
+	].join(" ");
+
+	const proxyCmd = proxyMatch[1].replace("ssh ", `ssh ${sshOpts} `);
 
 	return [
 		"-i",
@@ -181,7 +299,11 @@ function parseConnectionString(connectionString: string, keyPath: string): strin
 		"-o",
 		"UserKnownHostsFile=/dev/null",
 		"-o",
-		`ProxyCommand=${proxyMatch[1].replace("ssh ", `ssh -i ${keyPath} `)}`,
+		"HostKeyAlgorithms=+ssh-rsa",
+		"-o",
+		"PubkeyAcceptedAlgorithms=+ssh-rsa",
+		"-o",
+		`ProxyCommand=${proxyCmd}`,
 		"-o",
 		"ServerAliveInterval=5",
 		targetMatch[1],

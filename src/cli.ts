@@ -11,7 +11,13 @@
 
 import { parseArgs } from "node:util";
 import { convertImage } from "./convert.ts";
-import { type Channel, chrImageName, resolveAllVersions, resolveVersion } from "./versions.ts";
+import {
+	type Arch,
+	type Channel,
+	chrImageName,
+	resolveAllVersions,
+	resolveVersion,
+} from "./versions.ts";
 
 const commands = [
 	"version",
@@ -62,6 +68,10 @@ async function main() {
 		? ("stable" as Channel)
 		: parseChannel(args[1]);
 
+	// Parse --arch flag (default: arm64)
+	const archArg = args.find((a) => a.startsWith("--arch="));
+	const arch: Arch = archArg?.replace("--arch=", "") === "x86" ? "x86" : "arm64";
+
 	switch (command) {
 		case "version": {
 			if (args[1] === "all") {
@@ -87,6 +97,7 @@ async function main() {
 				version,
 				outputDir,
 				cacheDir,
+				arch,
 			});
 			console.log(`Done: ${result.qcow2Path}`);
 			break;
@@ -105,7 +116,7 @@ async function main() {
 
 			const outputIdx = args.indexOf("--output");
 			const outputDir = outputIdx >= 0 ? args[outputIdx + 1] : "Machines";
-			const qcow2File = `${outputDir}/${chrImageName(version)}.qcow2`;
+			const qcow2File = `${outputDir}/${chrImageName(version, arch)}.qcow2`;
 
 			await uploadObject(creds, namespace, bucketName, qcow2File);
 			break;
@@ -121,18 +132,23 @@ async function main() {
 			const creds = loadCredentials();
 			const namespace = await getNamespace(creds);
 			const bucketName = process.env.OCI_BUCKET_NAME || "chr-images";
-			const objectName = `${chrImageName(version)}.qcow2`;
+			const objectName = `${chrImageName(version, arch)}.qcow2`;
 
 			const imageId = await importImage(creds, {
 				namespace,
 				bucketName,
 				objectName,
-				displayName: `CHR-${version}-arm64`,
+				displayName: `CHR-${version}-${arch}`,
 			});
 
 			await waitForImage(creds, imageId);
-			await setImageShapeCompatibility(creds, imageId);
-			await removeNonArmShapes(creds, imageId);
+
+			if (arch === "arm64") {
+				await setImageShapeCompatibility(creds, imageId);
+				await removeNonArmShapes(creds, imageId);
+			} else {
+				await setImageShapeCompatibility(creds, imageId, "VM.Standard.E2.1.Micro");
+			}
 
 			console.log(`Image ready: ${imageId}`);
 			break;
@@ -218,14 +234,28 @@ async function main() {
 				throw new Error("Set CHR_IMAGE_ID env var (from 'make import-image' output)");
 			}
 
-			const instanceId = await launchInstance(creds, {
-				imageId,
-				displayName: `chr-${version}`,
-				availabilityDomain: ads[0].name,
-				subnetId: stack.subnetId,
-				ocpus: 1,
-				memoryInGBs: 1,
-			});
+			// Select shape based on architecture
+			const shape = arch === "x86" ? "VM.Standard.E2.1.Micro" : "VM.Standard.A1.Flex";
+			const launchOpts =
+				arch === "x86"
+					? {
+							imageId,
+							displayName: `chr-${version}-x86`,
+							availabilityDomain: ads[0].name,
+							subnetId: stack.subnetId,
+							shape,
+						}
+					: {
+							imageId,
+							displayName: `chr-${version}`,
+							availabilityDomain: ads[0].name,
+							subnetId: stack.subnetId,
+							shape,
+							ocpus: 1,
+							memoryInGBs: 1,
+						};
+
+			const instanceId = await launchInstance(creds, launchOpts);
 
 			const instance = await waitForInstance(creds, instanceId);
 			const publicIp = await getInstancePublicIp(creds, instanceId);
