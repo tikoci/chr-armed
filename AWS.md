@@ -215,13 +215,16 @@ aws sts get-caller-identity
 
 | Aspect | ARM64 | x86 |
 |--------|-------|-----|
-| **Instance type** | `t4g.micro` (Graviton2) | `t3.micro` (Intel/AMD) |
-| **Cost** | ~$0.0084/hr (~$6/mo) | Free tier: 750 hrs/mo for 12 months |
+| **Instance type** | `t4g.small` minimum (Graviton2) | `t3.micro` (Intel/AMD) |
+| **Cost** | ~$0.0168/hr (~$12/mo) | Free tier: 750 hrs/mo for 12 months |
 | **KVM** | ✅ Nitro (KVM-based) | ✅ Nitro (KVM-based) |
-| **Serial console** | ✅ | ✅ |
+| **Serial console** | ⚠️ No output after kernel boot | ✅ |
+| **Network (ENA)** | ❌ Not in ARM64 kernel | ✅ |
+| **Storage (NVMe)** | ✅ | ✅ |
 | **CHR image format** | RAW | RAW |
 | **Boot mode** | UEFI | Legacy BIOS |
 | **AMI architecture** | `arm64` | `x86_64` |
+| **Status** | ❌ Boots but no network | ✅ Working |
 
 Both architectures use Nitro instances (KVM hypervisor), which is exactly what RouterOS CHR needs.
 
@@ -351,12 +354,19 @@ Same security-first model as OCI:
 
 ## Instance Types and Cost
 
-### ARM64: t4g.micro
+### ARM64: t4g.small (minimum for ARM64)
+
+- 2 vCPU (Graviton2), 2 GB RAM
+- ~$0.0168/hr ≈ $12.26/month
+- **Required for ARM64** — t4g.micro (1GB) doesn't have enough RAM for first-boot
+- Nitro-based (KVM) — ideal for RouterOS CHR
+- ⚠️ **No network** — ARM64 kernel lacks ENA driver (see above)
+
+### ARM64: t4g.micro (does NOT work)
 
 - 2 vCPU (Graviton2), 1 GB RAM
 - ~$0.0084/hr ≈ $6.13/month
-- AWS sometimes offers 750 free hours/month for t4g.micro (check current promotions)
-- Nitro-based (KVM) — ideal for RouterOS CHR
+- ❌ **Shuts down immediately** — not enough RAM for ARM64 first-boot extraction
 
 ### x86: t3.micro
 
@@ -371,33 +381,62 @@ Same security-first model as OCI:
 
 ## Known Gotchas
 
-### ARM64 on AWS — Not Currently Working
+### ARM64 on AWS — No Network (Missing ENA Driver)
 
 > [!WARNING]
-> **ARM64 CHR does not boot on AWS Graviton instances (March 2026).**
-> The instance starts, reaches "running" state, then shuts down within ~10 seconds.
+> **ARM64 CHR boots on AWS Graviton but has no network connectivity (April 2026).**
 >
-> **Root cause (suspected):** All AWS ARM64 instances are Nitro-based, which uses
-> ENA (network) and NVMe (storage). The generic MikroTik CHR ARM64 disk image
-> (from mikrotik.com) appears to lack these drivers — it's built for virtio (KVM/QEMU).
+> **What works:**
+> - The ARM64 CHR image boots successfully on `t4g.small` (2GB+ RAM)
+> - The kernel loads, RouterOS extracts its system image, services start
+> - Confirmed via QEMU local testing: NVMe ✅, GICv3 ✅, virtio-net ✅
 >
-> The official MikroTik Marketplace AMI (x86 only) has ENA support, but no ARM64
-> Marketplace AMI exists. MikroTik has not published an ARM64-specific cloud image
-> with ENA/NVMe drivers.
+> **What doesn't work:**
+> - **No ENA driver** — the ARM64 CHR kernel does not include the Amazon ENA
+>   (Elastic Network Adapter) driver. All Graviton instances use ENA for networking.
+>   Without it, RouterOS sees zero network interfaces → no connectivity.
+> - **No serial console output** — the kernel doesn't output to the PL011 UART
+>   after UEFI hand-off (no `console=ttyAMA0` in the kernel command line)
+> - **t4g.micro (1GB) fails** — the ARM64 first-boot package extraction requires
+>   more than 1GB RAM. Instances shut down immediately with "InstanceInitiatedShutdown."
+>
+> **Root cause:** MikroTik builds the ARM64 CHR kernel with virtio-net/virtio-blk
+> drivers (for KVM/QEMU) but does NOT include the ENA driver. The x86 CHR kernel
+> apparently includes ENA, which is why x86 works on Nitro instances.
 >
 > **ARM64 CHR works fine on OCI** because OCI uses virtio for both network and storage.
 >
 > Use `--arch=x86` for AWS deployments (t3.micro, free tier eligible).
 
-### ENA and NVMe on AWS Nitro
+### How We Verified This
 
-AWS Nitro instances use ENA (Elastic Network Adapter) for networking and NVMe for
-storage. RouterOS CHR is primarily built for virtio-net and virtio-blk (KVM/QEMU).
+The ARM64 investigation tested multiple hypotheses:
 
-- **x86 CHR**: The official AWS Marketplace image supports ENA (confirmed). The
-  generic MikroTik image imported via `chr-armed` should also work on Nitro instances.
-- **ARM64 CHR**: No Marketplace image exists. The generic ARM64 image does NOT work
-  on Nitro (no ENA/NVMe drivers → immediate shutdown).
+| Hypothesis | Test | Result |
+|-----------|------|--------|
+| Broken ARM64 image (empty rootfs) | Compared with x86 | ARM64 uses packed `var/pdb/system/image` — this is normal, not broken |
+| Missing NVMe drivers | QEMU with NVMe storage | Boots fine ✅ — NVMe driver is in kernel |
+| GICv3 incompatibility | QEMU with gic-version=3 | Boots fine ✅ |
+| Import method corruption | dd-to-EBS vs import-snapshot | Same result — not import-related |
+| Instance type (memory) | t4g.micro vs t4g.small | t4g.micro (1GB) fails, t4g.small (2GB) boots ✅ |
+| Missing ENA driver | Kernel binary analysis | No `ena_com`, `ena_netdev` strings in ARM64 kernel |
+| Serial console misconfigured | Connected to serial | Only EFI stub output visible, no RouterOS prompt |
+
+**QEMU local test (definitive):**
+```
+$ qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a72 -m 2048 \
+    -bios edk2-aarch64-code.fd \
+    -drive file=chr-7.22.1-arm64.img,format=raw,if=none,id=nvme0 \
+    -device nvme,serial=deadbeef,drive=nvme0 \
+    -device virtio-net-pci,netdev=net0 -netdev user,id=net0 \
+    -nographic -serial mon:stdio
+
+Starting... → Starting services... → MikroTik 7.22.1 (stable)
+/interface print → ether1 (virtio-net) ✅
+/system resource print → board-name: CHR QEMU QEMU Virtual Machine, arm64
+```
+
+On AWS, the same image boots (t4g.small stays "running") but with zero network interfaces because there's no ENA driver.
 
 ### vmimport Role is Created by Root
 
@@ -430,24 +469,28 @@ The t3.micro free tier (x86) is excellent for testing but limited to 12 months.
 
 ## What We Haven't Tested Yet
 
-- **x86 serial console provisioning on AWS** — Import + launch verified; serial console provisioning pending
+- **x86 serial console provisioning on AWS** — ✅ Verified working (March 2026)
 - **Large image sizes** — S3 multipart upload for images > 5 GB
 - **Multiple instances** — Security group sharing across instances
 - **Cross-region deployment** — Different regions with `--region` flag
 
-### Verified (March 2026)
+### Verified (April 2026)
 
 | Step | ARM64 | x86 |
 |------|-------|-----|
 | S3 upload | ✅ | ✅ |
-| ImportSnapshot → AMI | ✅ `ami-0c95ce18e75407441` | ✅ `ami-0d5bdef59da5ba12c` |
-| Launch instance | ❌ boots then shuts down in ~10s | ✅ t3.micro stays running |
-| Serial console provision | ❌ blocked (instance stops) | ✅ password + SSH key |
-| SSH connect | ❌ | ✅ key auth verified |
+| ImportSnapshot → AMI | ✅ | ✅ `ami-0d5bdef59da5ba12c` |
+| Launch instance | ⚠️ t4g.small boots, t4g.micro fails (OOM) | ✅ t3.micro stays running |
+| Network connectivity | ❌ no ENA driver → no interfaces | ✅ |
+| Serial console output | ❌ no output after EFI stub | ✅ |
+| Serial console provision | ❌ blocked (no console output) | ✅ password + SSH key |
+| SSH connect | ❌ no network | ✅ key auth verified |
 
 > [!NOTE]
-> ARM64 failure is due to missing ENA/NVMe drivers on the generic CHR image.
-> All AWS Graviton instances require ENA/NVMe. Use OCI for ARM64 CHR.
+> ARM64 failure is due to the missing ENA (network) driver in the ARM64 CHR kernel.
+> NVMe (storage) works fine — confirmed via QEMU testing. The kernel boots and RouterOS
+> runs, but without a network driver it cannot communicate.
+> Use OCI for ARM64 CHR — it uses virtio, which is supported.
 
 ## References
 

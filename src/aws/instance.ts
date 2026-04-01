@@ -2,7 +2,8 @@
  * AWS EC2 instance lifecycle management.
  *
  * Handles launching, waiting, IP lookup, and termination of CHR instances.
- * Supports both ARM64 (t4g.micro) and x86 (t3.micro) instance types.
+ * ARM64 requires t4g.small (2GB) minimum — t4g.micro (1GB) causes OOM on first boot.
+ * x86 uses t3.micro (free tier eligible).
  */
 
 import {
@@ -23,9 +24,11 @@ export interface LaunchOptions {
 	keyName?: string;
 }
 
-/** Select instance type based on architecture. */
+/** Select instance type based on architecture.
+ * ARM64 needs t4g.small (2GB) — t4g.micro (1GB) OOMs during first-boot extraction.
+ */
 export function instanceTypeForArch(arch: "arm64" | "x86"): string {
-	return arch === "arm64" ? "t4g.micro" : "t3.micro";
+	return arch === "arm64" ? "t4g.small" : "t3.micro";
 }
 
 /** Launch an EC2 instance. Returns the instance ID. */

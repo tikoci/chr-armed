@@ -434,6 +434,11 @@ async function main() {
 			const version = await resolveVersion(channel);
 
 			if (provider === "aws") {
+				if (arch === "arm64") {
+					console.log("⚠️  WARNING: ARM64 CHR on AWS boots but has NO NETWORK.");
+					console.log("   The ARM64 kernel lacks the ENA driver required by Graviton.");
+					console.log("   Use --arch=x86 for AWS, or OCI for ARM64. See AWS.md.\n");
+				}
 				const { resolveRegion, createEC2Client } = await import("./aws/auth.ts");
 				const { getDefaultVpcId, ensureSecurityGroup } = await import("./aws/network.ts");
 				const { launchInstance, waitForInstance, getInstancePublicIp, instanceTypeForArch } = await import("./aws/instance.ts");

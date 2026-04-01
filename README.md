@@ -10,7 +10,7 @@ Handles the full lifecycle: download → convert → upload → import → netwo
 - **Oracle Cloud (OCI)** — Always Free ARM64 (A1.Flex) and x86 (E2.1.Micro)
 - **AWS EC2** — x86 (t3.micro free tier eligible)
 
-> **Note on ARM64:** OCI ARM64 works. AWS ARM64 (Graviton) does **not** work — the generic CHR image lacks ENA/NVMe drivers required by AWS Nitro instances. See [AWS.md](AWS.md#arm64-on-aws-does-not-work) for details.
+> **Note on ARM64:** OCI ARM64 works. AWS ARM64 (Graviton) **boots on t4g.small** (2GB+) but has **no network** — the ARM64 CHR kernel lacks the ENA driver required by AWS Nitro networking. See [AWS.md](AWS.md#arm64-on-aws) for the full investigation.
 
 ## Quick Start (OCI)
 
@@ -169,7 +169,8 @@ See [DESIGN.md](DESIGN.md) for architectural decisions, [OCI.md](OCI.md) for OCI
 | SSH key auth | ✅ | ✅ | ✅ |
 
 **Known issues:**
-- AWS ARM64 (Graviton) does not work — missing ENA/NVMe drivers
+- AWS ARM64 (Graviton) boots on t4g.small (2GB+) but has no network — missing ENA driver in ARM64 CHR kernel
+- AWS ARM64 on t4g.micro (1GB) shuts down immediately — not enough RAM for first-boot extraction
 - OCI ARM64 capacity is limited on free tier — may get "Out of host capacity"
 - The full workflow has not been tested as a single `step 1 → step N` run
 - Requires Bun runtime (not Node.js compatible due to `Bun.spawn`/`Bun.sleep`)
