@@ -25,6 +25,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
 	AuthorizeSecurityGroupIngressCommand,
+	DescribeInstanceStatusCommand,
 	type EC2Client,
 	GetConsoleOutputCommand,
 } from "@aws-sdk/client-ec2";
@@ -128,19 +129,17 @@ try {
 	});
 	await waitForInstance(ec2, instanceId);
 
-	// Open port 80 — RouterOS WebFig, our ENA canary
-	console.log("\nStep 6: Open port 80 for ENA connectivity test");
+	// Open ports 22, 80, 8728 — for maximum diagnostic coverage
+	console.log("\nStep 6: Open ports 22/80/8728 for ENA connectivity test");
 	await ec2.send(
 		new AuthorizeSecurityGroupIngressCommand({
 			GroupId: sgId,
-			IpPermissions: [
-				{
-					IpProtocol: "tcp",
-					FromPort: 80,
-					ToPort: 80,
-					IpRanges: [{ CidrIp: "0.0.0.0/0", Description: "chr-armed ENA test" }],
-				},
-			],
+			IpPermissions: [22, 80, 8728].map((port) => ({
+				IpProtocol: "tcp",
+				FromPort: port,
+				ToPort: port,
+				IpRanges: [{ CidrIp: "0.0.0.0/0", Description: "chr-armed ENA test" }],
+			})),
 		}),
 	);
 
@@ -166,44 +165,80 @@ try {
 	let enaWorking = false;
 	let consoleDumped = false;
 
-	while (Date.now() < deadline) {
+	// Helper: attempt a TCP connection via fetch, return status or error class
+	const tryPort = async (port: number): Promise<"ok" | "refused" | "dark"> => {
+		const url = port === 80 ? `http://${publicIp}/` : `http://${publicIp}:${port}/`;
 		try {
-			const resp = await fetch(`http://${publicIp}/`, {
-				signal: AbortSignal.timeout(5000),
-				redirect: "manual", // RouterOS may redirect to /webfig/
+			const resp = await fetch(url, {
+				signal: AbortSignal.timeout(4000),
+				redirect: "manual",
 			});
-			// Any HTTP response (200, 302, 401, 403) means RouterOS is up and ENA works
-			if (resp.status > 0) {
-				enaWorking = true;
-				console.log(`  HTTP ${resp.status} from RouterOS - ENA is working!`);
-				break;
-			}
-		} catch {
-			// Not ready yet — connection refused or timeout
+			if (resp.status > 0) return "ok";
+		} catch (e: unknown) {
+			const msg = e instanceof Error ? e.message : String(e);
+			if (msg.includes("ECONNREFUSED") || msg.includes("refused")) return "refused";
 		}
+		return "dark";
+	};
+
+	while (Date.now() < deadline) {
 		const elapsed = Math.round((Date.now() - startMs) / 1000);
 		const remaining = Math.round((deadline - Date.now()) / 1000);
-		process.stdout.write(`\r  Waiting... ${elapsed}s elapsed, ${remaining}s remaining`);
 
-		// Dump console output once at ~5 min to show boot diagnostics
+		// Try all three RouterOS ports in parallel
+		const [s80, s22, s8728] = await Promise.all([tryPort(80), tryPort(22), tryPort(8728)]);
+		process.stdout.write(
+			`\r  ${elapsed}s: p80=${s80} p22=${s22} p8728=${s8728}  (${remaining}s left)`,
+		);
+
+		if (s80 === "ok" || s22 === "ok" || s8728 === "ok") {
+			enaWorking = true;
+			console.log(
+				`\n  Response from RouterOS: p80=${s80} p22=${s22} p8728=${s8728} — ENA is working!`,
+			);
+			break;
+		}
+
+		// Dump console output + instance status at ~5 min for diagnostics
 		if (!consoleDumped && elapsed >= 300) {
 			consoleDumped = true;
-			console.log("\n\n  [Fetching EC2 console output for diagnostics...]");
+			console.log("\n\n  [Diagnostics at 5 min mark]");
+
+			// EC2 console output
 			try {
 				const out = await ec2.send(
 					new GetConsoleOutputCommand({ InstanceId: instanceId, Latest: true }),
 				);
-				const decoded = out.Output ? Buffer.from(out.Output, "base64").toString("utf8") : "";
-				if (decoded.trim()) {
-					console.log("  --- EC2 Console Output ---");
-					console.log(decoded.slice(-3000)); // last 3 KB
-					console.log("  --- End Console Output ---\n");
-				} else {
-					console.log("  (No console output — expected for ARM64 CHR with ttyAMA0 mismatch)\n");
+				const raw = out.Output ? Buffer.from(out.Output, "base64") : Buffer.alloc(0);
+				console.log(`  Console output: ${raw.length} bytes`);
+				if (raw.length > 0) {
+					// Show first 200 bytes as hex to detect control chars
+					console.log(`  First bytes (hex): ${raw.slice(0, 200).toString("hex")}`);
+					const visible = raw.toString("utf8").replace(/[^\x20-\x7E\n\r\t]/g, ".");
+					console.log("  --- Console text (non-printable → '.') ---");
+					console.log(visible.slice(-2000));
+					console.log("  ---");
 				}
 			} catch (e) {
-				console.log(`  (GetConsoleOutput failed: ${e})\n`);
+				console.log(`  (GetConsoleOutput failed: ${e})`);
 			}
+
+			// Instance status checks
+			try {
+				const status = await ec2.send(
+					new DescribeInstanceStatusCommand({
+						InstanceIds: [instanceId ?? ""],
+						IncludeAllInstances: true,
+					}),
+				);
+				const s = status.InstanceStatuses?.[0];
+				console.log(
+					`  Instance status: system=${s?.SystemStatus?.Status} instance=${s?.InstanceStatus?.Status} state=${s?.InstanceState?.Name}`,
+				);
+			} catch (e) {
+				console.log(`  (DescribeInstanceStatus failed: ${e})`);
+			}
+			console.log();
 		}
 
 		await Bun.sleep(ENA_POLL_INTERVAL_MS);
