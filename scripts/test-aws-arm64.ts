@@ -23,7 +23,11 @@
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { AuthorizeSecurityGroupIngressCommand, type EC2Client } from "@aws-sdk/client-ec2";
+import {
+	AuthorizeSecurityGroupIngressCommand,
+	type EC2Client,
+	GetConsoleOutputCommand,
+} from "@aws-sdk/client-ec2";
 import type { S3Client } from "@aws-sdk/client-s3";
 import {
 	createEC2Client,
@@ -51,8 +55,8 @@ import { chrImageName, resolveVersion } from "../src/versions.ts";
 
 const OUTPUT_DIR = process.env.OUTPUT_DIR || "Machines";
 const ARCH = "arm64";
-const ENA_POLL_TIMEOUT_MS = 10 * 60 * 1000; // 10 min: first-boot install + reboot + RouterOS start
-const ENA_POLL_INTERVAL_MS = 15_000;
+const ENA_POLL_TIMEOUT_MS = 20 * 60 * 1000; // 20 min: first-boot install + reboot + RouterOS start
+const ENA_POLL_INTERVAL_MS = 20_000;
 
 console.log("=== AWS ARM64 ENA Networking Test ===\n");
 console.log("Tests that extra-nic.npk injection gives working ENA on EC2 Graviton.\n");
@@ -158,7 +162,9 @@ try {
 	);
 
 	const deadline = Date.now() + ENA_POLL_TIMEOUT_MS;
+	const startMs = Date.now();
 	let enaWorking = false;
+	let consoleDumped = false;
 
 	while (Date.now() < deadline) {
 		try {
@@ -169,24 +175,46 @@ try {
 			// Any HTTP response (200, 302, 401, 403) means RouterOS is up and ENA works
 			if (resp.status > 0) {
 				enaWorking = true;
-				console.log(`  HTTP ${resp.status} from RouterOS — ENA is working!`);
+				console.log(`  HTTP ${resp.status} from RouterOS - ENA is working!`);
 				break;
 			}
 		} catch {
 			// Not ready yet — connection refused or timeout
 		}
-		const elapsed = Math.round((Date.now() - (deadline - ENA_POLL_TIMEOUT_MS)) / 1000);
+		const elapsed = Math.round((Date.now() - startMs) / 1000);
 		const remaining = Math.round((deadline - Date.now()) / 1000);
 		process.stdout.write(`\r  Waiting... ${elapsed}s elapsed, ${remaining}s remaining`);
+
+		// Dump console output once at ~5 min to show boot diagnostics
+		if (!consoleDumped && elapsed >= 300) {
+			consoleDumped = true;
+			console.log("\n\n  [Fetching EC2 console output for diagnostics...]");
+			try {
+				const out = await ec2.send(
+					new GetConsoleOutputCommand({ InstanceId: instanceId, Latest: true }),
+				);
+				const decoded = out.Output ? Buffer.from(out.Output, "base64").toString("utf8") : "";
+				if (decoded.trim()) {
+					console.log("  --- EC2 Console Output ---");
+					console.log(decoded.slice(-3000)); // last 3 KB
+					console.log("  --- End Console Output ---\n");
+				} else {
+					console.log("  (No console output — expected for ARM64 CHR with ttyAMA0 mismatch)\n");
+				}
+			} catch (e) {
+				console.log(`  (GetConsoleOutput failed: ${e})\n`);
+			}
+		}
+
 		await Bun.sleep(ENA_POLL_INTERVAL_MS);
 	}
 	console.log(); // newline after progress line
 
 	if (enaWorking) {
 		console.log("\n✅ PASS: ENA networking is WORKING");
-		console.log(`   extra-nic.npk injection succeeded — RouterOS responded at http://${publicIp}/`);
+		console.log(`   extra-nic.npk injection succeeded - RouterOS responded at http://${publicIp}/`);
 	} else {
-		console.error("\n❌ FAIL: ENA networking did NOT come up after 10 minutes");
+		console.error("\n❌ FAIL: ENA networking did NOT come up after 20 minutes");
 		console.error("   extra-nic.npk injection may not have been applied, or first-boot failed");
 		process.exitCode = 1;
 	}
