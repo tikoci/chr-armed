@@ -7,8 +7,9 @@
  */
 
 import {
-	DescribeImportSnapshotTasksCommand,
+	DeleteSnapshotCommand,
 	DeregisterImageCommand,
+	DescribeImportSnapshotTasksCommand,
 	type EC2Client,
 	ImportSnapshotCommand,
 	RegisterImageCommand,
@@ -22,10 +23,7 @@ export interface ImportImageOptions {
 }
 
 /** Import a raw disk image from S3 as an EBS snapshot. Returns the import task ID. */
-export async function importSnapshot(
-	ec2: EC2Client,
-	opts: ImportImageOptions,
-): Promise<string> {
+export async function importSnapshot(ec2: EC2Client, opts: ImportImageOptions): Promise<string> {
 	console.log(`Importing snapshot from s3://${opts.bucket}/${opts.objectKey} (${opts.arch})...`);
 
 	const result = await ec2.send(
@@ -80,9 +78,7 @@ export async function waitForImportSnapshot(
 		}
 
 		if (status === "error" || status === "deleted") {
-			throw new Error(
-				`Snapshot import failed: ${detail?.StatusMessage || status}`,
-			);
+			throw new Error(`Snapshot import failed: ${detail?.StatusMessage || status}`);
 		}
 
 		console.log(`  Import progress: ${progress}% (${status})`);
@@ -136,10 +132,12 @@ export async function registerImage(
 }
 
 /** Deregister an AMI. */
-export async function deregisterImage(
-	ec2: EC2Client,
-	imageId: string,
-): Promise<void> {
+export async function deregisterImage(ec2: EC2Client, imageId: string): Promise<void> {
 	console.log(`Deregistering AMI: ${imageId}`);
 	await ec2.send(new DeregisterImageCommand({ ImageId: imageId }));
+}
+
+export async function deleteSnapshot(ec2: EC2Client, snapshotId: string): Promise<void> {
+	console.log(`Deleting snapshot: ${snapshotId}`);
+	await ec2.send(new DeleteSnapshotCommand({ SnapshotId: snapshotId }));
 }

@@ -32,6 +32,7 @@ import {
 	verifyCredentials,
 } from "../src/aws/auth.ts";
 import {
+	deleteSnapshot,
 	deregisterImage,
 	importSnapshot,
 	registerImage,
@@ -77,6 +78,7 @@ const s3: S3Client = createS3Client(region);
 
 let instanceId: string | undefined;
 let amiId: string | undefined;
+let snapshotId: string | undefined;
 let sgId: string | undefined;
 
 try {
@@ -94,14 +96,14 @@ try {
 		arch: ARCH,
 		description: `chr-armed test ${imageName}`,
 	});
-	const snapshotId = await waitForImportSnapshot(ec2, taskId);
+	snapshotId = await waitForImportSnapshot(ec2, taskId);
 
 	// --- Register AMI ---
 	console.log("\nStep 3: Register AMI");
 	const testAmiName = `chr-armed-test-${imageName}-${Date.now()}`;
 	amiId = await registerImage(ec2, snapshotId, {
 		name: testAmiName,
-		description: `chr-armed ENA test — ${imageName}`,
+		description: `chr-armed ENA test - ${imageName}`,
 		arch: ARCH,
 	});
 
@@ -207,6 +209,12 @@ try {
 	if (amiId) {
 		await deregisterImage(ec2, amiId).catch((e: Error) =>
 			console.error(`  Deregister AMI failed: ${e.message}`),
+		);
+	}
+
+	if (snapshotId) {
+		await deleteSnapshot(ec2, snapshotId).catch((e: Error) =>
+			console.error(`  Delete snapshot failed: ${e.message}`),
 		);
 	}
 
