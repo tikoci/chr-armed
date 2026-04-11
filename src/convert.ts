@@ -9,6 +9,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { basename, join } from "node:path";
 import { type Arch, chrDownloadUrl, chrImageName } from "./versions.ts";
+import { prepareExtraNic } from "./inject.ts";
 
 export type OutputFormat = "qcow2" | "raw";
 
@@ -20,6 +21,12 @@ export interface ConvertOptions {
 	force?: boolean;
 	/** Output format: "qcow2" for OCI (default), "raw" for AWS (skips qemu-img). */
 	format?: OutputFormat;
+	/**
+	 * Inject extra-nic.npk into the raw image before upload (ARM64 AWS only).
+	 * Required for ENA (Elastic Network Adapter) support on AWS EC2 Graviton.
+	 * Linux only — warns and skips on macOS.
+	 */
+	injectExtraNic?: boolean;
 }
 
 export interface ConvertResult {
@@ -149,6 +156,11 @@ export async function convertImage(opts: ConvertOptions): Promise<ConvertResult>
 
 	const zipPath = await downloadImage(opts.version, opts.cacheDir, arch);
 	const rawPath = await unzipImage(zipPath, opts.outputDir);
+
+	if (opts.injectExtraNic) {
+		// AWS ARM64: inject extra-nic.npk before upload so ENA driver is present
+		await prepareExtraNic(rawPath, opts.version, opts.cacheDir, arch);
+	}
 
 	if (format === "raw") {
 		// AWS path: raw image is the final output (no qemu-img needed)

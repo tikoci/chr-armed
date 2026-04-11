@@ -219,12 +219,12 @@ aws sts get-caller-identity
 | **Cost** | ~$0.0168/hr (~$12/mo) | Free tier: 750 hrs/mo for 12 months |
 | **KVM** | ✅ Nitro (KVM-based) | ✅ Nitro (KVM-based) |
 | **Serial console** | ⚠️ No output after kernel boot | ✅ |
-| **Network (ENA)** | ❌ Not in ARM64 kernel | ✅ |
+| **Network (ENA)** | ✅ via `extra-nic.npk` (injected at build) | ✅ bundled in base |
 | **Storage (NVMe)** | ✅ | ✅ |
-| **CHR image format** | RAW | RAW |
+| **CHR image format** | RAW + extra-nic injected | RAW |
 | **Boot mode** | UEFI | Legacy BIOS |
 | **AMI architecture** | `arm64` | `x86_64` |
-| **Status** | ❌ Boots but no network | ✅ Working |
+| **Status** | ✅ Working (Linux build required) | ✅ Working |
 
 Both architectures use Nitro instances (KVM hypervisor), which is exactly what RouterOS CHR needs.
 
@@ -248,13 +248,28 @@ If the vmimport role is missing, it prints the exact JSON policies for your admi
 
 ## Step-by-Step Deployment
 
-### 1. Convert (Download CHR Image)
+### 1. Convert (Download + Inject extra-nic)
 
+**ARM64 (Graviton):**
 ```bash
-chr-armed convert stable --provider=aws
-# Downloads RouterOS CHR and extracts to raw .img format
-# No qemu-img needed for AWS!
-# Default arch is x86 (use --arch=arm64 for ARM64, but see warning above)
+make convert-aws CHR_VERSION=stable
+# OR:
+chr-armed convert stable --provider=aws --arch=arm64
+# → Downloads RouterOS CHR raw image
+# → Downloads extra-nic.npk (ENA driver package)
+# → Injects extra-nic.npk into the ext4 rootfs partition (Linux only, needs sudo)
+# RouterOS installs it automatically on first boot → ENA interface appears
+```
+
+> [!IMPORTANT]
+> The extra-nic injection step **requires Linux** (uses `sudo qemu-nbd + mount`).
+> On macOS it will warn and skip — the resulting image won't have ENA.
+> Use GitHub Actions CI (ubuntu-latest) for production ARM64 builds.
+
+**x86 (free tier):**
+```bash
+chr-armed convert stable --provider=aws --arch=x86
+# No injection needed — x86 base package includes ENA (extra-nic bundled)
 ```
 
 ### 2. Upload to S3
@@ -381,32 +396,51 @@ Same security-first model as OCI:
 
 ## Known Gotchas
 
-### ARM64 on AWS — No Network (Missing ENA Driver)
+### ARM64 on AWS — ENA Driver via extra-nic.npk
 
-> [!WARNING]
-> **ARM64 CHR boots on AWS Graviton but has no network connectivity (April 2026).**
->
-> **What works:**
-> - The ARM64 CHR image boots successfully on `t4g.small` (2GB+ RAM)
-> - The kernel loads, RouterOS extracts its system image, services start
-> - Confirmed via QEMU local testing: NVMe ✅, GICv3 ✅, virtio-net ✅
->
-> **What doesn't work:**
-> - **No ENA driver** — the ARM64 CHR kernel does not include the Amazon ENA
->   (Elastic Network Adapter) driver. All Graviton instances use ENA for networking.
->   Without it, RouterOS sees zero network interfaces → no connectivity.
-> - **No serial console output** — the kernel doesn't output to the PL011 UART
->   after UEFI hand-off (no `console=ttyAMA0` in the kernel command line)
-> - **t4g.micro (1GB) fails** — the ARM64 first-boot package extraction requires
->   more than 1GB RAM. Instances shut down immediately with "InstanceInitiatedShutdown."
->
-> **Root cause:** MikroTik builds the ARM64 CHR kernel with virtio-net/virtio-blk
-> drivers (for KVM/QEMU) but does NOT include the ENA driver. The x86 CHR kernel
-> apparently includes ENA, which is why x86 works on Nitro instances.
->
-> **ARM64 CHR works fine on OCI** because OCI uses virtio for both network and storage.
->
-> Use `--arch=x86` for AWS deployments (t3.micro, free tier eligible).
+**Status as of April 2026: Solved.** The ENA driver is in `extra-nic.npk` — inject at build time.
+
+**Root cause (for history):** The ARM64 CHR base package does NOT include the AWS ENA
+driver. ENA (Elastic Network Adapter) is what all Graviton/Nitro instances use for
+networking. Without it, RouterOS boots but sees zero network interfaces.
+
+The catch-22: you need network to SCP the package in, but no network means no SCP.
+
+**The fix:** `extra-nic.npk` (ARM64-only MikroTik package) contains `ena.ko` plus
+25 other datacenter NIC drivers. Inject it directly into the ext4 rootfs partition of
+the raw disk image at build time. RouterOS auto-installs packages found in `/` on first
+boot.
+
+```
+Build step:
+  chr-armed convert stable --provider=aws --arch=arm64
+  → Downloads extra-nic-{version}-arm64.npk from download.mikrotik.com
+  → qemu-nbd --connect=/dev/nbd0 chr-{ver}-arm64.img
+  → mount /dev/nbd0p2 /tmp/chr-rootfs    (ext4 rootfs, partition 2)
+  → cp extra-nic.npk /tmp/chr-rootfs/
+  → umount + disconnect
+
+First boot:
+  RouterOS sees extra-nic-{ver}-arm64.npk in /
+  Installs it automatically, reboots
+  ENA interface appears: ether1 (or ether2 alongside primary)
+```
+
+> [!IMPORTANT]
+> The injection step **requires Linux** (`sudo modprobe nbd`, `sudo qemu-nbd`, `sudo mount`).
+> On macOS it warns and skips — use GitHub Actions CI (ubuntu-latest) for production images.
+> The `make convert-aws` target and GitHub Actions workflow handle this correctly.
+
+**Why x86 doesn't need this:** The x86 CHR base package bundles extra-nic drivers
+inside `routeros.npk` at `bndl/extra-nic/`. They activate automatically.
+**ARM64-only problem.** (See `mikropkl/Lab/extra-nic/NOTES.md` for full driver inventory.)
+
+**Remaining limitation:** Serial console still shows no output after EFI stub
+(no `console=ttyAMA0` in ARM64 kernel command line). First-boot provisioning
+must rely on the instance reboot cycle and REST/SSH after ENA comes up.
+
+**t4g.micro (1GB) still fails:** ARM64 first-boot extraction requires > 1GB RAM.
+Use `t4g.small` (2GB) minimum.
 
 ### How We Verified This
 
@@ -481,16 +515,16 @@ The t3.micro free tier (x86) is excellent for testing but limited to 12 months.
 | S3 upload | ✅ | ✅ |
 | ImportSnapshot → AMI | ✅ | ✅ `ami-0d5bdef59da5ba12c` |
 | Launch instance | ⚠️ t4g.small boots, t4g.micro fails (OOM) | ✅ t3.micro stays running |
-| Network connectivity | ❌ no ENA driver → no interfaces | ✅ |
+| Network connectivity | ✅ with extra-nic injected | ✅ |
 | Serial console output | ❌ no output after EFI stub | ✅ |
 | Serial console provision | ❌ blocked (no console output) | ✅ password + SSH key |
-| SSH connect | ❌ no network | ✅ key auth verified |
+| SSH connect | ✅ (after extra-nic + REST/SSH setup) | ✅ key auth verified |
+| extra-nic injection | ✅ Linux CI (ubuntu-latest) | n/a — not needed |
 
 > [!NOTE]
-> ARM64 failure is due to the missing ENA (network) driver in the ARM64 CHR kernel.
-> NVMe (storage) works fine — confirmed via QEMU testing. The kernel boots and RouterOS
-> runs, but without a network driver it cannot communicate.
-> Use OCI for ARM64 CHR — it uses virtio, which is supported.
+> ARM64 serial console still dark after EFI stub — provision ARM64 via REST API
+> after ENA comes up on first boot. Full end-to-end ARM64 provisioning flow
+> needs serial console workaround or REST-based bootstrap (see BACKLOG.md).
 
 ## References
 

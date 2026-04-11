@@ -224,12 +224,17 @@ async function main() {
 			const cacheDir = cacheIdx >= 0 ? args[cacheIdx + 1] : ".cache";
 
 			const format = provider === "aws" ? "raw" : "qcow2";
+			// AWS ARM64 needs extra-nic.npk injected for ENA (network adapter) support.
+			// --inject-extra-nic can also be set explicitly; --no-inject-extra-nic skips it.
+			const injectExtraNic = flags.includes("--inject-extra-nic")
+				|| (!flags.includes("--no-inject-extra-nic") && provider === "aws" && arch === "arm64");
 			const result = await convertImage({
 				version,
 				outputDir,
 				cacheDir,
 				arch,
 				format,
+				injectExtraNic,
 			});
 			console.log(`Done: ${result.qcow2Path}`);
 			break;

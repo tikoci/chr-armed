@@ -97,6 +97,32 @@ This wasn't originally planned but proved valuable — all the serial console, s
 3. The AWS SDK works with Bun despite not being officially supported
 4. Re-implementing SigV4 would be fragile and error-prone
 
+## AWS Networking: extra-nic.npk Injection for ARM64 ENA Driver
+
+**Problem:** ARM64 CHR on AWS Graviton (t4g) has zero network interfaces despite the instance booting successfully. All AWS Nitro instances use ENA (Elastic Network Adapter). The ARM64 CHR base `routeros.npk` does NOT include the ENA kernel module (`ena.ko`). Discovery: agent investigation of `extra-nic-7.22.1-arm64.npk` found it contains `ena.ko` alongside 25 other datacenter NIC drivers (Intel, Mellanox, Chelsio, etc.). See `mikropkl/Lab/extra-nic/NOTES.md`.
+
+**Catch-22:** No network → can't SCP/upload the package → still no ENA → stuck.
+
+**Why x86 doesn't have this problem:** x86 CHR bundles extra-nic drivers inside `routeros.npk` at `bndl/extra-nic/`. They auto-activate. ARM64 ships them separately — `extra-nic` is ARM64-only (x86 ignores the separate package).
+
+**Rejected alternatives:**
+- SCP after boot → requires network to do it (circular dependency)
+- AWS EC2 user data → RouterOS doesn't read cloud metadata at all
+- Helper EC2 instance to modify EBS volume → possible but complex two-instance dance
+- Two-stage image (boot without ENA, somehow configure) → ENA is the only NIC on Graviton; there's no fallback
+
+**Chosen approach:** Inject `extra-nic.npk` into the ext4 root filesystem of the raw disk image **at build time**, before upload to S3. RouterOS auto-installs any `.npk` file found in `/` on the next boot. This is the same mechanism as `scp ... admin@routeros:/` — just done offline into the image.
+
+**Implementation:**
+- `src/inject.ts`: `downloadExtraNic()` + `injectExtraNicIntoImage()` + `prepareExtraNic()`
+- `src/convert.ts`: `ConvertOptions.injectExtraNic?: boolean` triggers injection after unzip
+- `src/cli.ts`: Auto-enabled when `--provider=aws --arch=arm64`; escapable with `--no-inject-extra-nic`
+- Injection uses `sudo qemu-nbd --connect=/dev/nbd0` + `sudo mount /dev/nbd0p2` (Linux only)
+- macOS: warns and skips cleanly (build in CI for production ARM64 images)
+- Idempotent: checks if file exists in rootfs before copying
+
+**Build requirement caveat:** The injection step requires Linux with `qemu-nbd` and `sudo`. GitHub Actions (ubuntu-latest) satisfies this. macOS dev machines do not have `/dev/nbd*`. The build warns clearly and the image will lack ENA on macOS — acceptable for dev iteration, not acceptable for production.
+
 ## AWS Image Format: RAW (Not QCOW2)
 
 AWS `ImportSnapshot` accepts RAW disk images directly. This means:
