@@ -32,7 +32,7 @@ jobs:
 
       # qemu-nbd is needed for the extra-nic injection (partition mount)
       - name: Install qemu-utils
-        run: sudo apt-get install -y qemu-utils
+        run: sudo apt-get update && sudo apt-get install -y qemu-utils
 
       # Build ARM64 image with extra-nic.npk injected (Linux-only step)
       - name: Build ARM64 image with extra-nic injection
