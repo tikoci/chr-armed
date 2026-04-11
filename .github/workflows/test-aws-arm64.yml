@@ -48,7 +48,7 @@ jobs:
           echo "Image: $IMG ($(du -h $IMG | cut -f1))"
           # Mount ext4 partition 2 via nbd and check for extra-nic.npk
           sudo modprobe nbd max_part=8
-          sudo qemu-nbd --connect=/dev/nbd0 "$IMG"
+          sudo qemu-nbd --format=raw --connect=/dev/nbd0 "$IMG"
           sleep 1
           mkdir -p /tmp/chr-verify
           sudo mount /dev/nbd0p2 /tmp/chr-verify
