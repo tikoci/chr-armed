@@ -17,7 +17,7 @@
  *
  * HOW IT WORKS (Linux):
  *   1. sudo modprobe nbd max_part=8
- *   2. sudo qemu-nbd --connect=/dev/nbd0 <raw-img>
+ *   2. sudo qemu-nbd --format=raw --connect=/dev/nbd0 <raw-img>
  *   3. sudo mount /dev/nbd0p2 <tmpdir>        (partition 2 = ext4 rootfs)
  *   4. sudo cp extra-nic.npk <tmpdir>/
  *   5. sudo umount / disconnect
@@ -65,9 +65,7 @@ export async function downloadExtraNic(version: string, cacheDir: string): Promi
 
 	const buf = await response.arrayBuffer();
 	await Bun.write(dest, buf);
-	console.log(
-		`Saved: ${dest} (${(buf.byteLength / 1024 / 1024).toFixed(1)} MB)`,
-	);
+	console.log(`Saved: ${dest} (${(buf.byteLength / 1024 / 1024).toFixed(1)} MB)`);
 	return dest;
 }
 
@@ -90,10 +88,7 @@ async function runCmd(argv: string[]): Promise<void> {
  * @param rawImgPath  Path to the raw .img file (modified in-place)
  * @param npkPath     Path to the extra-nic.npk to inject
  */
-export async function injectExtraNicIntoImage(
-	rawImgPath: string,
-	npkPath: string,
-): Promise<void> {
+export async function injectExtraNicIntoImage(rawImgPath: string, npkPath: string): Promise<void> {
 	if (process.platform !== "linux") {
 		console.warn("");
 		console.warn("  ⚠  extra-nic injection requires Linux (qemu-nbd + mount).");
@@ -117,7 +112,7 @@ export async function injectExtraNicIntoImage(
 
 	// 2. Connect raw image to /dev/nbd0
 	console.log("  Connecting image to /dev/nbd0 via qemu-nbd...");
-	await runCmd(["sudo", "qemu-nbd", "--connect=/dev/nbd0", rawImgPath]);
+	await runCmd(["sudo", "qemu-nbd", "--format=raw", "--connect=/dev/nbd0", rawImgPath]);
 
 	// Short wait for partition devices to be created by the kernel
 	await Bun.sleep(1000);
