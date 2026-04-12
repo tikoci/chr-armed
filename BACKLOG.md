@@ -50,6 +50,8 @@ Parking lot for future work, ideas, and experiments. Items here are not committe
 
 ## Ideas & Experiments
 
+- **AWS Graviton ARM64 boot loop:** CHR ARM64 kernel 5.6.3 doesn't boot on Graviton (empty DTB + ACPI incompatibility). The `extra-nic.npk` approach is correct in theory but untestable until MikroTik ships a CHR ARM64 image with proper AWS Nitro ACPI support. Track MikroTik releases for a newer ARM64 kernel. Until then, AWS support is x86 only.
+- **AWS x86 baseline test:** To validate the test infrastructure (script, vmimport, security groups), run a t3.small x86 test with the x86 CHR image. This would prove the framework works even though ARM64 doesn't.
 - **ARM64 region hunting:** Determine which OCI regions reliably have A1.Flex capacity for free tier. Candidates: us-ashburn-1, us-phoenix-1, eu-frankfurt-1. May need a second account to test (region is permanent).
 - **PAR (pre-authenticated request) sharing:** Can we create public PARs so users import from our bucket instead of uploading to theirs?
 - **Image capabilities API:** Investigate programmatically disabling BIOS boot mode (currently done manually in console)

@@ -142,6 +142,30 @@ AWS VM Import requires an IAM role named exactly `vmimport` with a trust policy 
 
 **Design choice:** The `setup-aws` command attempts to create the role. If IAM permissions are insufficient, it prints the exact JSON policies needed for manual creation by an admin. This handles both the "power user" and "restricted user" cases.
 
+## AWS Graviton: CHR ARM64 Boot Incompatibility (Boot Loop)
+
+**Finding (2026-04-12):** CHR ARM64 does NOT boot on AWS Graviton (t4g.small, Graviton2).
+
+**Symptom:** EC2 instance enters an infinite boot loop. Console output (captured from `GetConsoleOutput`) shows the pattern repeated 6+ times before the 5-minute mark:
+```
+EFI stub: Booting Linux Kernel...
+EFI stub: Generating empty DTB
+EFI stub: Exiting boot services and installing virtual address map...
+UEFI firmware (version  built at 09:00:00 on Nov  1 2018)   ← machine resets
+EFI stub: Booting Linux Kernel...
+```
+No kernel output ever appears after the EFI stub handoff. Zero TCP responses on any port (22, 80, 8728) even after 20+ minutes.
+
+**Root cause:** `EFI stub: Generating empty DTB` is the diagnostic signal. AWS Graviton Nitro provides ACPI tables (not a Device Tree/FDT) for hardware discovery. The CHR ARM64 Linux 5.6.3 kernel EFI stub generates an empty DTB when no FDT is supplied by UEFI firmware. If the kernel doesn't process ACPI tables correctly, it boots with no hardware knowledge → panics at earliest memory or CPU init → Nitro hypervisor resets the VM → UEFI loads again → repeat.
+
+**This is a kernel-level incompatibility** between CHR ARM64 kernel 5.6.3 (compiled by MikroTik, 2020) and AWS Nitro/Graviton UEFI. The `extra-nic.npk` ENA question is entirely irrelevant — RouterOS never starts.
+
+**Implication:** CHR ARM64 on AWS requires MikroTik to update the ARM64 kernel with proper AWS Nitro ACPI support. Not something we can fix in this project.
+
+**What works:** CHR ARM64 boots on Oracle Cloud (Ampere A1.Flex / ARMv8.5 Neoverse N1) and under QEMU with EDK2 UEFI. Both provide FDT-based boot paths that the CHR kernel handles.
+
+**Next diagnostic option (if needed):** Test CHR x86 on an AWS t3.small (x86 instance) to validate the test script/AWS infrastructure is sound, separate from the ARM64 kernel issue.
+
 ## Provider Flag: `--provider=oci|aws`
 
 Rather than separate binaries or sub-commands (`chr-armed-oci`, `chr-armed-aws`), we use a `--provider` flag. Each command branches internally to OCI or AWS code paths. This keeps the CLI surface simple — same commands for both providers, just different backends.
